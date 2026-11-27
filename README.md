@@ -49,8 +49,9 @@ and `ffmpeg` 9.0.1, both run strictly as black boxes; the scripts drive
 - 3 to 9, 12, 16, 24, 32 and 33 channels at 8 / 16 / 24 / 32 bits;
 - WAVs with an extensible `fmt` chunk and with trailing chunks.
 
-A further 124 single-level streams (1 – 32 channels × 4 depths, distinct
-content per channel) map the multichannel layout.
+A further 125 single-level streams (1 – 32 channels at 16 bits, 2 – 32 at
+8 / 24 / 32 bits, distinct content per channel) map the multichannel
+layout.
 
 | direction | before this round | now |
 | --- | --- | --- |
@@ -58,7 +59,7 @@ content per channel) map the multichannel layout.
 | this encoder → vendor verify (`mac -v`: file digest + every frame CRC) | 835 of 835 written (290 shapes refused) | **1095 of 1095 written** (30 shapes refused) |
 | this encoder → vendor decode (`mac -d`), byte-identical WAV | 835 of 835 | **1095 of 1095** |
 | this encoder → `ffmpeg` decode, bit-exact | 825 of 825 it accepts | **825 of 825 it accepts** |
-| layout corpus (1 – 32 channels × 4 depths), vendor → this decoder | — | **122 of 124** |
+| layout corpus (1 – 32 channels × 4 depths), vendor → this decoder | — | **123 of 125** |
 
 Reading the table:
 
