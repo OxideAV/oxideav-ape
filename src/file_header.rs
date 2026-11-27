@@ -607,6 +607,20 @@ impl FileInfo {
     pub fn data_len(&self) -> usize {
         self.data_len
     }
+
+    /// Re-anchor an info parsed from the head of a file to the whole
+    /// file's length: the old era derives its frame-data length from
+    /// the buffer remainder, which a head-only parse underestimates.
+    #[cfg(feature = "registry")]
+    pub(crate) fn rebased(mut self, file_len: u64) -> Self {
+        if self.descriptor.is_none() {
+            self.audio_data_len = file_len
+                .saturating_sub(self.audio_data_offset as u64)
+                .saturating_sub(u64::from(self.terminating_data_bytes));
+        }
+        self.data_len = usize::try_from(file_len).unwrap_or(usize::MAX);
+        self
+    }
 }
 
 /// Header-level sanity of the sound parameters and frame geometry, both

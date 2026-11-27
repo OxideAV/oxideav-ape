@@ -173,6 +173,8 @@
 #[doc(hidden)]
 pub mod cascade;
 pub mod config;
+#[cfg(feature = "registry")]
+pub mod container;
 pub mod decoder;
 #[doc(hidden)]
 pub mod decorrelate;
@@ -298,6 +300,8 @@ pub fn registry_name() -> &'static str {
     CRATE_NAME
 }
 
+#[cfg(feature = "registry")]
+pub use container::{ApeDemuxer, ApeMuxer, FramePacket, StreamHeader};
 #[cfg(feature = "registry")]
 pub use registry::{
     ApeEncoderOptions, CODEC_ID, FrameworkDecoder, FrameworkEncoder, bits_for_sample_format,

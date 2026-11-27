@@ -28,24 +28,31 @@
 //! `compression_level` option selects the profile (label or raw code);
 //! `blocks_per_frame` tunes the frame size.
 
-use crate::decoder::ApeDecoder;
+use crate::container::{FramePacket, StreamHeader};
+use crate::decoder::FrameShape;
 use crate::encoder::{ApeEncoder, DEFAULT_BLOCKS_PER_FRAME, EncoderConfig};
 use crate::error::Error as ApeError;
 use crate::file_header::FileInfo;
 use crate::header::CompressionLevel;
 use oxideav_core::registry::CodecInfo;
 use oxideav_core::{
-    AudioFrame, CodecCapabilities, CodecId, CodecOptionsStruct, CodecParameters, Decoder, Encoder,
-    Error as CoreError, Frame, OptionField, OptionKind, OptionValue, Packet, Result as CoreResult,
-    RuntimeContext, SampleFormat, TimeBase, parse_options,
+    AudioFrame, CodecCapabilities, CodecId, CodecOptions, CodecOptionsStruct, CodecParameters,
+    Decoder, Encoder, Error as CoreError, Frame, OptionField, OptionKind, OptionValue, Packet,
+    Result as CoreResult, RuntimeContext, SampleFormat, TimeBase, parse_options,
 };
+use std::collections::VecDeque;
 
 /// The registry codec id this crate claims.
 pub const CODEC_ID: &str = "ape";
 
 /// Map a crate error onto the framework error type.
 fn to_core(e: ApeError) -> CoreError {
-    CoreError::invalid(e.to_string())
+    match e {
+        ApeError::Unsupported(_) | ApeError::NotImplemented => {
+            CoreError::unsupported(e.to_string())
+        }
+        other => CoreError::invalid(other.to_string()),
+    }
 }
 
 /// The [`SampleFormat`] a parsed file's PCM decodes to, per the §6.9
@@ -60,47 +67,74 @@ pub fn sample_format_for(bits_per_sample: u16) -> Option<SampleFormat> {
     }
 }
 
-/// Whole-file packet-facing adapter over [`ApeDecoder`].
+/// How the decoder is being fed.
+enum Feed {
+    /// Whole-file bytes accumulating in a buffer; the header is parsed
+    /// once enough of them are in.
+    WholeFile {
+        buf: Vec<u8>,
+        info: Option<Box<FileInfo>>,
+        next_frame: u32,
+    },
+    /// One demuxed [`FramePacket`] per packet, described by the
+    /// stream's [`StreamHeader`].
+    Frames {
+        header: StreamHeader,
+        queue: VecDeque<(Option<i64>, Vec<u8>)>,
+    },
+}
+
+/// Packet-facing adapter over the frame decoder.
+///
+/// Two input shapes: the **whole-file** contract (feed the complete
+/// file's bytes in one or more packets — what a caller holding an
+/// `.ape` file as a blob does), and the **frame** contract (one
+/// [`FramePacket`] per packet, selected when the stream parameters
+/// carry a [`StreamHeader`] — what this crate's demuxer produces).
 pub struct FrameworkDecoder {
     codec_id: CodecId,
-    buf: Vec<u8>,
-    info: Option<FileInfo>,
-    next_frame: u32,
+    feed: Feed,
     blocks_emitted: u64,
     flushed: bool,
+    output: Option<CodecParameters>,
 }
 
 impl FrameworkDecoder {
-    /// Fresh decoder with an empty input buffer.
+    /// Fresh whole-file decoder with an empty input buffer.
     pub fn new() -> Self {
         FrameworkDecoder {
             codec_id: CodecId::new(CODEC_ID),
-            buf: Vec::new(),
-            info: None,
-            next_frame: 0,
+            feed: Feed::WholeFile {
+                buf: Vec::new(),
+                info: None,
+                next_frame: 0,
+            },
             blocks_emitted: 0,
             flushed: false,
+            output: None,
         }
     }
 
-    /// Try to parse the header/tail once enough bytes are buffered.
-    fn ensure_info(&mut self) -> CoreResult<()> {
-        if self.info.is_some() {
-            return Ok(());
-        }
-        match FileInfo::parse(&self.buf) {
-            Ok(info) => {
-                self.info = Some(info);
-                Ok(())
-            }
-            // Both variants can mean "the header simply is not all
-            // here yet" while more packets may still arrive.
-            Err(ApeError::Truncated) | Err(ApeError::InvalidMagic) if !self.flushed => {
-                Err(CoreError::NeedMore)
-            }
-            Err(e) => Err(to_core(e)),
-        }
+    /// Decoder for a demuxed stream: frame packets described by
+    /// `header`.
+    pub fn for_frames(header: StreamHeader) -> Self {
+        let mut dec = Self::new();
+        dec.output = output_params_for(header.sample_rate, header.channels, header.bits_per_sample);
+        dec.feed = Feed::Frames {
+            header,
+            queue: VecDeque::new(),
+        };
+        dec
     }
+}
+
+/// The decoded-output description for a stream shape.
+fn output_params_for(sample_rate: u32, channels: u16, bits: u16) -> Option<CodecParameters> {
+    let mut p = CodecParameters::audio(CodecId::new(CODEC_ID));
+    p.sample_rate = Some(sample_rate);
+    p.channels = Some(channels);
+    p.sample_format = Some(sample_format_for(bits)?);
+    Some(p)
 }
 
 impl Default for FrameworkDecoder {
@@ -115,37 +149,98 @@ impl Decoder for FrameworkDecoder {
     }
 
     fn send_packet(&mut self, packet: &Packet) -> CoreResult<()> {
-        self.buf.extend_from_slice(&packet.data);
+        match &mut self.feed {
+            Feed::WholeFile { buf, .. } => buf.extend_from_slice(&packet.data),
+            Feed::Frames { queue, .. } => queue.push_back((packet.pts, packet.data.clone())),
+        }
         Ok(())
     }
 
     fn receive_frame(&mut self) -> CoreResult<Frame> {
-        self.ensure_info()?;
-        let info = self.info.as_ref().expect("ensure_info populated it");
-        if self.next_frame >= info.total_frames {
-            return Err(CoreError::Eof);
+        let flushed = self.flushed;
+        match &mut self.feed {
+            Feed::Frames { header, queue } => {
+                let Some((pts, data)) = queue.pop_front() else {
+                    return Err(if flushed {
+                        CoreError::Eof
+                    } else {
+                        CoreError::NeedMore
+                    });
+                };
+                let frame = FramePacket::parse(&data).map_err(to_core)?;
+                let shape = FrameShape {
+                    version: header.version,
+                    level: header.compression_level,
+                    channels: header.channels,
+                    bits_per_sample: header.bits_per_sample,
+                };
+                let bytes = shape
+                    .decode_bytes(frame.words, usize::from(frame.offset), frame.blocks)
+                    .map_err(to_core)?;
+                Ok(Frame::Audio(AudioFrame {
+                    samples: frame.blocks,
+                    pts,
+                    data: vec![bytes],
+                }))
+            }
+            Feed::WholeFile {
+                buf,
+                info,
+                next_frame,
+            } => {
+                // Parse the header/tail once enough bytes are buffered.
+                if info.is_none() {
+                    match FileInfo::parse(buf) {
+                        Ok(parsed) => {
+                            self.output = output_params_for(
+                                parsed.sample_rate,
+                                parsed.channels,
+                                parsed.bits_per_sample,
+                            );
+                            *info = Some(Box::new(parsed));
+                        }
+                        // Both variants can mean "the header simply is
+                        // not all here yet" while more packets may
+                        // still arrive.
+                        Err(ApeError::Truncated) | Err(ApeError::InvalidMagic) if !flushed => {
+                            return Err(CoreError::NeedMore);
+                        }
+                        Err(e) => return Err(to_core(e)),
+                    }
+                }
+                let info = info.as_deref().expect("parsed above");
+                if *next_frame >= info.total_frames {
+                    return Err(CoreError::Eof);
+                }
+                // Frames read through the shared audio-region bit
+                // array, so decoding waits until the buffered bytes
+                // cover that region.
+                if (buf.len() as u64) < info.audio_data_end() && !flushed {
+                    return Err(CoreError::NeedMore);
+                }
+                let index = *next_frame;
+                let end = usize::try_from(info.audio_data_end())
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                let audio = buf
+                    .get(info.audio_data_offset..end)
+                    .ok_or_else(|| to_core(ApeError::Truncated))?;
+                let offset = usize::try_from(info.frame_offset_in_audio(index).map_err(to_core)?)
+                    .map_err(|_| to_core(ApeError::Truncated))?;
+                let samples = info.frame_blocks(index).map_err(to_core)?;
+                let bytes = FrameShape::of(info)
+                    .decode_bytes(audio, offset, samples)
+                    .map_err(to_core)?;
+                let pts = i64::try_from(self.blocks_emitted).ok();
+                *next_frame += 1;
+                self.blocks_emitted += u64::from(samples);
+                Ok(Frame::Audio(AudioFrame {
+                    samples,
+                    pts,
+                    data: vec![bytes],
+                }))
+            }
         }
-        // Frames read through the shared audio-region bit array, so
-        // decoding waits until the buffered bytes cover that region.
-        if (self.buf.len() as u64) < info.audio_data_end() {
-            return if self.flushed {
-                Err(to_core(ApeError::Truncated))
-            } else {
-                Err(CoreError::NeedMore)
-            };
-        }
-        let dec = ApeDecoder::from_parsed(&self.buf, info.clone()).map_err(to_core)?;
-        let index = self.next_frame;
-        let bytes = dec.decode_frame_bytes(index).map_err(to_core)?;
-        let samples = dec.info().frame_blocks(index).map_err(to_core)?;
-        let pts = i64::try_from(self.blocks_emitted).ok();
-        self.next_frame += 1;
-        self.blocks_emitted += u64::from(samples);
-        Ok(Frame::Audio(AudioFrame {
-            samples,
-            pts,
-            data: vec![bytes],
-        }))
     }
 
     fn flush(&mut self) -> CoreResult<()> {
@@ -154,19 +249,41 @@ impl Decoder for FrameworkDecoder {
     }
 
     fn reset(&mut self) -> CoreResult<()> {
-        self.buf.clear();
-        self.info = None;
-        self.next_frame = 0;
+        match &mut self.feed {
+            Feed::WholeFile {
+                buf,
+                info,
+                next_frame,
+            } => {
+                buf.clear();
+                *info = None;
+                *next_frame = 0;
+                self.output = None;
+            }
+            // After a seek the demuxer resumes at another frame; the
+            // stream description is unchanged.
+            Feed::Frames { queue, .. } => queue.clear(),
+        }
         self.blocks_emitted = 0;
         self.flushed = false;
         Ok(())
     }
+
+    fn output_params(&self) -> Option<CodecParameters> {
+        self.output.clone()
+    }
 }
 
 /// Direct decoder factory — the [`oxideav_core`] `DecoderFactory`
-/// signature, also usable without going through the registry.
-pub fn make_decoder(_params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
-    Ok(Box::new(FrameworkDecoder::new()))
+/// signature, also usable without going through the registry. Stream
+/// parameters whose extradata is a [`StreamHeader`] (a stream opened
+/// by this crate's demuxer) select the frame-packet contract; anything
+/// else gets the whole-file contract.
+pub fn make_decoder(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
+    match StreamHeader::parse(&params.extradata).map_err(to_core)? {
+        Some(header) => Ok(Box::new(FrameworkDecoder::for_frames(header))),
+        None => Ok(Box::new(FrameworkDecoder::new())),
+    }
 }
 
 /// The inverse of [`sample_format_for`]: the bit depth a framework
@@ -252,6 +369,23 @@ impl CodecOptionsStruct for ApeEncoderOptions {
     }
 }
 
+/// The option keys addressed to this encoder. A pipeline forwards the
+/// source container's track records to the encoder under namespaced
+/// keys (`mkv.*`, `mp4.*`, …); those are not this codec's and are
+/// skipped. Bare keys and keys under the codec's own `ape.` namespace
+/// are kept, so an unknown one of those is still an error.
+fn own_options(options: &CodecOptions) -> CodecOptions {
+    let mut own = CodecOptions::new();
+    for (key, value) in options.iter() {
+        match key.split_once('.') {
+            Some((CODEC_ID, rest)) => own.insert(rest, value),
+            Some(_) => {}
+            None => own.insert(key, value),
+        }
+    }
+    own
+}
+
 /// Whole-file packet-facing adapter over [`ApeEncoder`]: PCM frames
 /// in, one packet holding the complete `.ape` file out after `flush`.
 pub struct FrameworkEncoder {
@@ -281,7 +415,7 @@ impl FrameworkEncoder {
                 "ape stores U8 / S16 / S24 / S32 PCM only, got {format:?}"
             ))
         })?;
-        let opts: ApeEncoderOptions = parse_options(&params.options)?;
+        let opts: ApeEncoderOptions = parse_options(&own_options(&params.options))?;
         let mut cfg = EncoderConfig::new(opts.compression_level, channels, sample_rate, bits);
         cfg.blocks_per_frame = opts.blocks_per_frame;
         let enc = ApeEncoder::new(cfg).map_err(to_core)?;
@@ -379,6 +513,7 @@ pub fn register(ctx: &mut RuntimeContext) {
             .encoder_options::<ApeEncoderOptions>()
             .payload_magic(crate::header::MAGIC),
     );
+    crate::container::register(ctx);
 }
 
 oxideav_core::register!("ape", register);
@@ -386,6 +521,7 @@ oxideav_core::register!("ape", register);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::ApeDecoder;
 
     const NOISE_STEREO: &[u8] = include_bytes!("../tests/fixtures/noise_stereo.ape");
     const TWO_FRAME: &[u8] = include_bytes!("../tests/fixtures/two_frame_mono8k.ape");

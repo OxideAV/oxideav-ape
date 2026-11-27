@@ -128,50 +128,11 @@ impl<'a> ApeDecoder<'a> {
     /// The frame's per-channel PCM together with its prologue, both
     /// sample widths.
     fn frame_pcm_and_prologue(&self, index: u32) -> Result<(Vec<Vec<i32>>, FramePrologue)> {
-        if self.is_wide() {
-            let out = decode_frame_residuals_wide(
-                self.audio_region()?,
-                self.frame_offset(index)?,
-                self.info.version,
-                self.info.channels,
-                self.info.frame_blocks(index)?,
-            )?;
-            let pcm = frame_pcm_wide(
-                &out,
-                self.info.version,
-                self.info.compression_level,
-                self.info.channels,
-            )?;
-            return Ok((pcm, out.prologue));
-        }
-        let out = self.frame_residuals(index)?;
-        let prologue = out.prologue;
-        let pcm = if out.silent {
-            out.arrays
-        } else {
-            frame_pcm_at_depth(
-                &out,
-                self.info.version,
-                self.info.compression_level,
-                self.info.channels,
-                self.info.bits_per_sample,
-            )?
-        };
-        if crate::pcm::multichannel_pairs(
-            usize::from(self.info.channels),
-            self.info.bits_per_sample,
+        FrameShape::of(&self.info).decode(
+            self.audio_region()?,
+            self.frame_offset(index)?,
+            self.info.frame_blocks(index)?,
         )
-        .is_none()
-        {
-            // No reference layout exists for this shape (see
-            // `multichannel_pairs`): the unpaired reading stands only
-            // if the frame's own checksum vouches for it.
-            let bytes = interleave_pcm_bytes(&pcm, self.info.bits_per_sample)?;
-            if !prologue.matches_pcm_crc(&bytes) {
-                return Err(Error::Unsupported("seven-channel streams at 16 or 24 bits"));
-            }
-        }
-        Ok((pcm, prologue))
     }
 
     /// Decode frame `index` as far as the staged material allows:
@@ -213,14 +174,11 @@ impl<'a> ApeDecoder<'a> {
     /// (the §6.9 per-bit-depth layout — what a WAV `data` chunk
     /// carries) and verify it against the frame's stored CRC.
     pub fn decode_frame_bytes(&self, index: u32) -> Result<Vec<u8>> {
-        let (pcm, prologue) = self.frame_pcm_and_prologue(index)?;
-        let bytes = interleave_pcm_bytes(&pcm, self.info.bits_per_sample)?;
-        if !prologue.matches_pcm_crc(&bytes) {
-            return Err(Error::Malformed(
-                "stored frame CRC disagrees with the decoded PCM",
-            ));
-        }
-        Ok(bytes)
+        FrameShape::of(&self.info).decode_bytes(
+            self.audio_region()?,
+            self.frame_offset(index)?,
+            self.info.frame_blocks(index)?,
+        )
     }
 
     /// Decode the whole file into one interleaved PCM byte stream,
@@ -244,6 +202,85 @@ impl<'a> ApeDecoder<'a> {
         }
         let mut input = BitInput::new_le_words(audio, (offset as u64) * 8);
         Ok(FramePrologue::read(&mut input).matches_pcm_crc(pcm_bytes))
+    }
+}
+
+/// The stream facts one frame's decode depends on. Frames are
+/// independent (§6.10.1: nothing but the bit-array position survives a
+/// frame boundary), so this plus the frame's bytes and block count is
+/// everything a decode needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameShape {
+    pub(crate) version: u16,
+    pub(crate) level: crate::header::CompressionLevel,
+    pub(crate) channels: u16,
+    pub(crate) bits_per_sample: u16,
+}
+
+impl FrameShape {
+    pub(crate) fn of(info: &FileInfo) -> Self {
+        FrameShape {
+            version: info.version,
+            level: info.compression_level,
+            channels: info.channels,
+            bits_per_sample: info.bits_per_sample,
+        }
+    }
+
+    /// Decode the frame at byte `offset` of `audio` (a slice whose
+    /// start lies on the bit array's word grid) into per-channel PCM.
+    pub(crate) fn decode(
+        &self,
+        audio: &[u8],
+        offset: usize,
+        blocks: u32,
+    ) -> Result<(Vec<Vec<i32>>, FramePrologue)> {
+        let (pcm, prologue) = if self.bits_per_sample == 32 {
+            let out =
+                decode_frame_residuals_wide(audio, offset, self.version, self.channels, blocks)?;
+            let pcm = frame_pcm_wide(&out, self.version, self.level, self.channels)?;
+            (pcm, out.prologue)
+        } else {
+            let out = decode_frame_residuals(audio, offset, self.version, self.channels, blocks)?;
+            let prologue = out.prologue;
+            let pcm = if out.silent {
+                out.arrays
+            } else {
+                frame_pcm_at_depth(
+                    &out,
+                    self.version,
+                    self.level,
+                    self.channels,
+                    self.bits_per_sample,
+                )?
+            };
+            (pcm, prologue)
+        };
+        if crate::pcm::multichannel_pairs(usize::from(self.channels), self.bits_per_sample)
+            .is_none()
+        {
+            // No reference layout exists for this shape (see
+            // `multichannel_pairs`): the unpaired reading stands only
+            // if the frame's own checksum vouches for it.
+            let bytes = interleave_pcm_bytes(&pcm, self.bits_per_sample)?;
+            if !prologue.matches_pcm_crc(&bytes) {
+                return Err(Error::Unsupported("seven-channel streams at 16 or 24 bits"));
+            }
+        }
+        Ok((pcm, prologue))
+    }
+
+    /// [`Self::decode`] assembled into the stored interleaved byte
+    /// order and verified against the frame's stored CRC.
+    pub(crate) fn decode_bytes(&self, audio: &[u8], offset: usize, blocks: u32) -> Result<Vec<u8>> {
+        let (pcm, prologue) = self.decode(audio, offset, blocks)?;
+        let bytes = interleave_pcm_bytes(&pcm, self.bits_per_sample)?;
+        if !prologue.matches_pcm_crc(&bytes) {
+            return Err(Error::Malformed(
+                "stored frame CRC disagrees with the decoded PCM",
+            ));
+        }
+        Ok(bytes)
     }
 }
 

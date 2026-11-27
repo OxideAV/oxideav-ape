@@ -610,7 +610,7 @@ impl OffsetPredictorWide {
 
 /// The per-coded-array chain of §6.3 for 32-bit-sample streams: the
 /// same three stages as [`ArrayPredictor`], on 64-bit values (see
-/// [`OffsetPredictorWide`] and [`NnFilter::decode_wide`] for the
+/// `OffsetPredictorWide` and [`NnFilter::decode_wide`] for the
 /// measured widths).
 #[derive(Debug, Clone)]
 pub struct WideArrayPredictor {
