@@ -35,6 +35,8 @@ format is loosely based on [Keep a Changelog] and the crate adheres to
   registry decoder honours `DecoderLimits::max_alloc_bytes_per_frame`.
   Exceeding either is the new `Error::LimitExceeded` /
   `ResourceExhausted`, raised before allocating.
+- The demuxer reads at most 64 MiB of header region and refuses a
+  frame whose seek-table span is far larger than its audio.
 - Checked arithmetic in the range coder (shift widths), the bit input
   (word addressing), the encoder (bit-depth range, 32-bit seek-table
   offsets, WAV chunk walking) and the synthesised WAV header.

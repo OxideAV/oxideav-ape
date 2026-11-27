@@ -259,6 +259,19 @@ fn large_headers_junk_prefixes_and_cut_files_open_cleanly() {
     assert!(!pcm.is_empty());
     assert_eq!(pcm, whole[..pcm.len()]);
 
+    // A frame the seek table sizes far beyond its audio is not read
+    // into memory: here the last frame claims 10 kB for 16 blocks.
+    let mut bloated = stream(2, 16, 32, 16, CompressionLevel::Fast);
+    let declared = u32::from_le_bytes(bloated[24..28].try_into().unwrap());
+    bloated[24..28].copy_from_slice(&(declared + 10_000).to_le_bytes());
+    bloated.extend(std::iter::repeat_n(0u8, 10_000));
+    let mut demux = open(&ctx, &bloated);
+    assert!(demux.next_packet().is_ok());
+    assert!(matches!(
+        demux.next_packet(),
+        Err(CoreError::InvalidData(_))
+    ));
+
     // Not an .ape file at all.
     let mut junk = Cursor::new(vec![0u8; 4096]);
     assert!(ctx.containers.probe_input(&mut junk, None).is_err());

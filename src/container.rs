@@ -61,6 +61,11 @@ const FRAME_READ_AHEAD: u64 = 8;
 /// Largest junk prefix the demuxer searches for the magic.
 const MAX_JUNK_SEARCH: u64 = 16 << 20;
 
+/// Largest header region (junk prefix, descriptor, header, seek table
+/// and stored WAV header together) the demuxer reads into memory. A
+/// day of 192 kHz audio is under a megabyte of seek table.
+const MAX_HEAD_BYTES: u64 = 64 << 20;
+
 /// The stream facts a frame decode depends on, as carried in the
 /// demuxed stream's extradata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +225,7 @@ impl ApeDemuxer {
                 Ok(info) => break info,
                 // Not enough of the file yet: the header structures (or
                 // the magic behind a junk prefix) may lie further in.
-                Err(ApeError::Truncated) if take < file_len => {}
+                Err(ApeError::Truncated) if take < file_len.min(MAX_HEAD_BYTES) => {}
                 Err(ApeError::InvalidMagic) if take < file_len.min(MAX_JUNK_SEARCH) => {}
                 Err(e) => return Err(to_core(e)),
             }
@@ -295,7 +300,17 @@ impl Demuxer for ApeDemuxer {
             .saturating_add(3 + FRAME_READ_AHEAD)
             & !3;
         let last = audio_start.saturating_add(last).min(audio_end);
-        let len = usize::try_from(last.saturating_sub(first))
+        // A frame of incompressible audio is a little larger than its
+        // PCM; a seek table claiming far more than that for one frame
+        // is not sizing a real frame.
+        let pcm_bytes = u64::from(blocks) * u64::from(self.info.block_align());
+        let span = last.saturating_sub(first);
+        if span > pcm_bytes.saturating_mul(2).saturating_add(4096) {
+            return Err(CoreError::invalid(
+                "ape: seek table gives a frame far more bytes than its audio",
+            ));
+        }
+        let len = usize::try_from(span)
             .map_err(|_| CoreError::invalid("ape: frame too large for this platform"))?;
         let mut data = Vec::with_capacity(FRAME_PACKET_HEAD_LEN + len);
         data.push((rel & 3) as u8);
