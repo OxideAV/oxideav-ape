@@ -24,9 +24,9 @@
 //! handled upstream (it carries no entropy payload at all).
 
 use crate::error::{Error, Result};
-use crate::frame::{FrameFlags, FrameResiduals};
+use crate::frame::{FrameFlags, FrameResiduals, WideFrameResiduals};
 use crate::header::CompressionLevel;
-use crate::predict::{ArrayPredictor, CROSS_TERM_VERSION};
+use crate::predict::{ArrayPredictor, CROSS_TERM_VERSION, WideArrayPredictor};
 
 /// §6.9 channel decorrelation, decode direction: recover the stored
 /// sample pair `(s0, s1)` from the decorrelated `(X, Y)` pair. The
@@ -36,6 +36,76 @@ use crate::predict::{ArrayPredictor, CROSS_TERM_VERSION};
 pub const fn reconstruct_sample_pair(x: i32, y: i32) -> (i32, i32) {
     let s0 = x.wrapping_sub(y / 2);
     (s0, s0.wrapping_add(y))
+}
+
+/// The channel pairs a stream of three or more channels decorrelates,
+/// as the index of each pair's first channel.
+///
+/// Black-box (vendor streams of every channel count from 3 to 32 at
+/// each bit depth, with distinct content per channel; frame CRCs and
+/// the source PCM as the fitness test): a multichannel frame codes one
+/// array per channel, each through its own mono-form predictor chain
+/// with no cross term. At 16 and 24 bits, for the pairs below, array
+/// `i` carries the average-type signal `X` and array `i + 1` the
+/// difference-type signal `Y` of the §6.9 transform over channels `i`
+/// and `i + 1`: four channels pair `(0,1)` and `(2,3)`; six pair
+/// `(0,1)` and `(4,5)`; eight and more pair `(0,1)`, `(4,5)` and
+/// `(6,7)`; three and five pair nothing. At 8 and 32 bits no channel
+/// is paired at any count. Seven channels at 16 / 24 bits return
+/// `None`: the vendor tool does not decode its own output for that
+/// shape, so it has no reference.
+pub(crate) fn multichannel_pairs(
+    channels: usize,
+    bits_per_sample: u16,
+) -> Option<&'static [usize]> {
+    if !matches!(bits_per_sample, 16 | 24) {
+        return Some(&[]);
+    }
+    match channels {
+        4 => Some(&[0, 2]),
+        6 => Some(&[0, 4]),
+        7 => None,
+        8..=32 => Some(&[0, 4, 6]),
+        _ => Some(&[]),
+    }
+}
+
+/// Undo the pair transform of [`multichannel_pairs`] in place over
+/// per-channel signals.
+fn multichannel_reconstruct(signals: &mut [Vec<i32>], bits_per_sample: u16) -> Result<()> {
+    // A shape with no reference layout is left unpaired; the decoder
+    // facade accepts such a frame only when its stored CRC agrees.
+    let pairs = multichannel_pairs(signals.len(), bits_per_sample).unwrap_or(&[]);
+    for &first in pairs {
+        let (head, tail) = signals.split_at_mut(first + 1);
+        for (x, y) in head[first].iter_mut().zip(tail[0].iter_mut()) {
+            let (s0, s1) = reconstruct_sample_pair(*x, *y);
+            *x = s0;
+            *y = s1;
+        }
+    }
+    Ok(())
+}
+
+/// Apply the pair transform of [`multichannel_pairs`]: per-channel PCM
+/// in, the signals each array codes out.
+fn multichannel_decorrelate(channels: &[Vec<i32>], bits_per_sample: u16) -> Result<Vec<Vec<i32>>> {
+    let pairs = multichannel_pairs(channels.len(), bits_per_sample).ok_or(Error::InvalidInput(
+        "seven-channel streams at 16 or 24 bits are not supported",
+    ))?;
+    if channels.iter().any(|c| c.len() != channels[0].len()) {
+        return Err(Error::Malformed("PCM channels disagree on length"));
+    }
+    let mut signals = channels.to_vec();
+    for &first in pairs {
+        let (head, tail) = signals.split_at_mut(first + 1);
+        for (s0, s1) in head[first].iter_mut().zip(tail[0].iter_mut()) {
+            let y = s1.wrapping_sub(*s0);
+            *s0 = s0.wrapping_add(y / 2);
+            *s1 = y;
+        }
+    }
+    Ok(signals)
 }
 
 /// Reconstruct one non-silent frame's per-channel PCM from its decoded
@@ -51,6 +121,19 @@ pub fn frame_pcm(
     version: u16,
     level: CompressionLevel,
     channels: u16,
+) -> Result<Vec<Vec<i32>>> {
+    frame_pcm_at_depth(res, version, level, channels, 16)
+}
+
+/// [`frame_pcm`] with the stream's bit depth, which selects the
+/// channel pairing of a stream of three or more channels
+/// ([`multichannel_pairs`]); mono and stereo do not depend on it.
+pub(crate) fn frame_pcm_at_depth(
+    res: &FrameResiduals,
+    version: u16,
+    level: CompressionLevel,
+    channels: u16,
+    bits_per_sample: u16,
 ) -> Result<Vec<Vec<i32>>> {
     if res.silent {
         return Ok(res.arrays.clone());
@@ -110,9 +193,134 @@ pub fn frame_pcm(
             }
             Ok(vec![ch0, ch1])
         }
+        (c, n) if c >= 3 && n == usize::from(c) => {
+            // Three or more channels: every array runs its own
+            // mono-form chain, then the paired channels are
+            // reconstructed (see `multichannel_pairs`).
+            let mut signals = res
+                .arrays
+                .iter()
+                .map(|arr| {
+                    let mut pred = ArrayPredictor::new(version, level)?;
+                    Ok(arr.iter().map(|&r| pred.decode(r, 0)).collect())
+                })
+                .collect::<Result<Vec<Vec<i32>>>>()?;
+            multichannel_reconstruct(&mut signals, bits_per_sample)?;
+            Ok(signals)
+        }
         _ => Err(Error::Malformed(
             "channel count disagrees with the coded array layout",
         )),
+    }
+}
+
+/// [`frame_pcm`] for a 32-bit-sample stream: the same per-block walk
+/// over [`WideArrayPredictor`] chains. Each reconstructed signal value
+/// leaves its chain as the low 32 bits of the 64-bit result, the
+/// stereo cross terms are those 32-bit values, and the §6.9
+/// decorrelation wraps in 32 bits (black-box: full-scale 32-bit stereo
+/// streams, whose `s1 - s0` passes 32 bits on most blocks, decode with
+/// every frame CRC agreeing).
+pub(crate) fn frame_pcm_wide(
+    res: &WideFrameResiduals,
+    version: u16,
+    level: CompressionLevel,
+    channels: u16,
+) -> Result<Vec<Vec<i32>>> {
+    let silent_pcm = |n: usize| vec![vec![0i32; n]; usize::from(channels)];
+    if res.silent {
+        return Ok(silent_pcm(res.arrays.first().map_or(0, Vec::len)));
+    }
+    let flags = res.prologue.flags.unwrap_or_default();
+    let mono = |arr: &Vec<i64>| -> Result<Vec<i32>> {
+        let mut pred = WideArrayPredictor::new(version, level)?;
+        Ok(arr.iter().map(|&r| pred.decode(r, 0) as i32).collect())
+    };
+    match (channels, res.arrays.len()) {
+        (1, 1) => Ok(vec![mono(&res.arrays[0])?]),
+        (2, 1) if flags.has(FrameFlags::PSEUDO_STEREO) => {
+            let x = mono(&res.arrays[0])?;
+            Ok(vec![x.clone(), x])
+        }
+        (2, 2) => {
+            let (arr_y, arr_x) = (&res.arrays[0], &res.arrays[1]);
+            let n = arr_y.len();
+            if arr_x.len() != n {
+                return Err(Error::Malformed("stereo coded arrays disagree on length"));
+            }
+            let mut y_pred = WideArrayPredictor::new(version, level)?;
+            let mut x_pred = WideArrayPredictor::new(version, level)?;
+            let mut ch0 = Vec::with_capacity(n);
+            let mut ch1 = Vec::with_capacity(n);
+            let mut last_x = 0i32;
+            for i in 0..n {
+                let y = y_pred.decode(arr_y[i], i64::from(last_x)) as i32;
+                let x = x_pred.decode(arr_x[i], i64::from(y)) as i32;
+                last_x = x;
+                let (s0, s1) = reconstruct_sample_pair(x, y);
+                ch0.push(s0);
+                ch1.push(s1);
+            }
+            Ok(vec![ch0, ch1])
+        }
+        (c, n) if c >= 3 && n == usize::from(c) => {
+            let mut signals = res
+                .arrays
+                .iter()
+                .map(mono)
+                .collect::<Result<Vec<Vec<i32>>>>()?;
+            multichannel_reconstruct(&mut signals, 32)?;
+            Ok(signals)
+        }
+        _ => Err(Error::Malformed(
+            "channel count disagrees with the coded array layout",
+        )),
+    }
+}
+
+/// Encode mirror of [`frame_pcm_wide`]: per-channel 32-bit PCM in,
+/// 64-bit coded residual arrays out (Y then X for stereo, one array
+/// per channel otherwise). The decorrelated pair is formed in wrapping
+/// 32-bit arithmetic, which is what the decode direction inverts.
+pub(crate) fn pcm_to_coded_arrays_wide(
+    channels: &[Vec<i32>],
+    version: u16,
+    level: CompressionLevel,
+) -> Result<Vec<Vec<i64>>> {
+    match channels {
+        [ch0, ch1] => {
+            if ch0.len() != ch1.len() {
+                return Err(Error::Malformed("PCM channels disagree on length"));
+            }
+            let mut x_pred = WideArrayPredictor::new(version, level)?;
+            let mut y_pred = WideArrayPredictor::new(version, level)?;
+            let n = ch0.len();
+            let mut arr_y = Vec::with_capacity(n);
+            let mut arr_x = Vec::with_capacity(n);
+            let mut last_x = 0i32;
+            for i in 0..n {
+                let y = ch1[i].wrapping_sub(ch0[i]);
+                let x = ch0[i].wrapping_add(y / 2);
+                arr_y.push(y_pred.encode(i64::from(y), i64::from(last_x)));
+                arr_x.push(x_pred.encode(i64::from(x), i64::from(y)));
+                last_x = x;
+            }
+            Ok(vec![arr_y, arr_x])
+        }
+        [] => Err(Error::Malformed("no PCM channels to encode")),
+        [mono] => {
+            let mut pred = WideArrayPredictor::new(version, level)?;
+            Ok(vec![
+                mono.iter().map(|&s| pred.encode(i64::from(s), 0)).collect(),
+            ])
+        }
+        many => multichannel_decorrelate(many, 32)?
+            .iter()
+            .map(|ch| {
+                let mut pred = WideArrayPredictor::new(version, level)?;
+                Ok(ch.iter().map(|&s| pred.encode(i64::from(s), 0)).collect())
+            })
+            .collect(),
     }
 }
 
@@ -127,6 +335,17 @@ pub fn pcm_to_coded_arrays(
     channels: &[Vec<i32>],
     version: u16,
     level: CompressionLevel,
+) -> Result<Vec<Vec<i32>>> {
+    pcm_to_coded_arrays_at_depth(channels, version, level, 16)
+}
+
+/// [`pcm_to_coded_arrays`] with the stream's bit depth (see
+/// [`frame_pcm_at_depth`]).
+pub(crate) fn pcm_to_coded_arrays_at_depth(
+    channels: &[Vec<i32>],
+    version: u16,
+    level: CompressionLevel,
+    bits_per_sample: u16,
 ) -> Result<Vec<Vec<i32>>> {
     match channels {
         [mono] => {
@@ -158,9 +377,18 @@ pub fn pcm_to_coded_arrays(
             }
             Ok(vec![arr_first, arr_second])
         }
-        _ => Err(Error::Malformed(
-            "encode mirror covers mono and plain stereo only",
-        )),
+        [] => Err(Error::Malformed("no PCM channels to encode")),
+        many => {
+            // Three or more channels: one mono-form array per channel
+            // over the pair-decorrelated signals (see `frame_pcm`).
+            multichannel_decorrelate(many, bits_per_sample)?
+                .iter()
+                .map(|ch| {
+                    let mut pred = ArrayPredictor::new(version, level)?;
+                    Ok(ch.iter().map(|&x| pred.encode(x, 0)).collect())
+                })
+                .collect()
+        }
     }
 }
 
@@ -168,7 +396,10 @@ pub fn pcm_to_coded_arrays(
 /// (the byte stream the per-frame CRC covers and a WAV `data` chunk
 /// carries), per the §6.9 bit-depth table: 8-bit stores `value + 128`
 /// as one unsigned byte, 16-bit one little-endian `i16`, 24-bit three
-/// little-endian bytes (two's-complement truncation).
+/// little-endian bytes (two's-complement truncation), 32-bit one
+/// little-endian `i32` (the layout a 32-bit integer WAV carries;
+/// black-box — the vendor tool's 32-bit output and the stored frame
+/// CRCs agree with it).
 pub fn interleave_pcm_bytes(channels: &[Vec<i32>], bits_per_sample: u16) -> Result<Vec<u8>> {
     let n = channels.first().map_or(0, Vec::len);
     if channels.iter().any(|c| c.len() != n) {
@@ -178,10 +409,9 @@ pub fn interleave_pcm_bytes(channels: &[Vec<i32>], bits_per_sample: u16) -> Resu
         8 => 1usize,
         16 => 2,
         24 => 3,
+        32 => 4,
         _ => {
-            return Err(Error::Malformed(
-                "bits-per-sample outside the staged {8, 16, 24} set",
-            ));
+            return Err(Error::Malformed("bits per sample outside {8, 16, 24, 32}"));
         }
     };
     let mut out = Vec::with_capacity(n * channels.len() * bytes_per);
@@ -191,7 +421,8 @@ pub fn interleave_pcm_bytes(channels: &[Vec<i32>], bits_per_sample: u16) -> Resu
             match bits_per_sample {
                 8 => out.push(v.wrapping_add(128) as u8),
                 16 => out.extend_from_slice(&(v as i16).to_le_bytes()),
-                _ => out.extend_from_slice(&(v as u32).to_le_bytes()[..3]),
+                24 => out.extend_from_slice(&(v as u32).to_le_bytes()[..3]),
+                _ => out.extend_from_slice(&v.to_le_bytes()),
             }
         }
     }
@@ -212,9 +443,10 @@ pub fn deinterleave_pcm_bytes(
         8 => 1usize,
         16 => 2,
         24 => 3,
+        32 => 4,
         _ => {
             return Err(Error::InvalidInput(
-                "bits-per-sample outside the staged {8, 16, 24} set",
+                "bits per sample outside {8, 16, 24, 32}",
             ));
         }
     };
@@ -234,7 +466,8 @@ pub fn deinterleave_pcm_bytes(
             let v = match bits_per_sample {
                 8 => i32::from(s[0]) - 128,
                 16 => i32::from(i16::from_le_bytes([s[0], s[1]])),
-                _ => (i32::from_le_bytes([0, s[0], s[1], s[2]])) >> 8,
+                24 => (i32::from_le_bytes([0, s[0], s[1], s[2]])) >> 8,
+                _ => i32::from_le_bytes([s[0], s[1], s[2], s[3]]),
             };
             out[ch].push(v);
         }
@@ -263,7 +496,15 @@ mod tests {
             assert_eq!(deinterleave_pcm_bytes(&mono, bits, 1).unwrap(), vec![ch0]);
         }
         assert!(deinterleave_pcm_bytes(&[0; 3], 16, 1).is_err());
-        assert!(deinterleave_pcm_bytes(&[0; 4], 32, 1).is_err());
+        assert!(deinterleave_pcm_bytes(&[0; 4], 20, 1).is_err());
+        let wide = [i32::MIN, -1, 0, 1, i32::MAX];
+        let bytes = interleave_pcm_bytes(&[wide.to_vec()], 32).unwrap();
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(&bytes[..4], &i32::MIN.to_le_bytes());
+        assert_eq!(
+            deinterleave_pcm_bytes(&bytes, 32, 1).unwrap(),
+            vec![wide.to_vec()]
+        );
         assert!(deinterleave_pcm_bytes(&[0; 4], 16, 0).is_err());
         assert_eq!(
             deinterleave_pcm_bytes(&[], 16, 2).unwrap(),
@@ -442,7 +683,7 @@ mod tests {
     #[test]
     fn interleave_rejects_ragged_and_unstaged_depths() {
         assert!(interleave_pcm_bytes(&[vec![0; 2], vec![0; 3]], 16).is_err());
-        assert!(interleave_pcm_bytes(&[vec![0; 2]], 32).is_err());
+        assert!(interleave_pcm_bytes(&[vec![0; 2]], 12).is_err());
         assert_eq!(interleave_pcm_bytes(&[], 16).unwrap(), Vec::<u8>::new());
     }
 }

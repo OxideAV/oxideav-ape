@@ -16,9 +16,12 @@
 
 use crate::error::{Error, Result};
 use crate::file_header::FileInfo;
-use crate::frame::{FrameResiduals, decode_frame_residuals};
-use crate::pcm::{frame_pcm, interleave_pcm_bytes};
+use crate::frame::{
+    FramePrologue, FrameResiduals, decode_frame_residuals, decode_frame_residuals_wide,
+};
+use crate::pcm::{frame_pcm_at_depth, frame_pcm_wide, interleave_pcm_bytes};
 use crate::pipeline::DeltaSource;
+use crate::range_coder::BitInput;
 
 /// One frame's decode outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,17 +95,83 @@ impl<'a> ApeDecoder<'a> {
         self.data.get(start..end).ok_or(Error::Truncated)
     }
 
-    /// Decode frame `index` through the entropy layer.
+    /// Byte offset of frame `index` within the audio region.
+    fn frame_offset(&self, index: u32) -> Result<usize> {
+        usize::try_from(self.info.frame_offset_in_audio(index)?).map_err(|_| Error::Truncated)
+    }
+
+    /// Whether the stream's residuals need the 64-bit path (32-bit
+    /// samples).
+    fn is_wide(&self) -> bool {
+        self.info.bits_per_sample == 32
+    }
+
+    /// Decode frame `index` through the entropy layer. A 32-bit-sample
+    /// stream's residuals do not fit this 32-bit view and report
+    /// [`Error::Unsupported`]; its PCM is available through the
+    /// `decode_frame*` methods.
     pub fn frame_residuals(&self, index: u32) -> Result<FrameResiduals> {
-        let offset = usize::try_from(self.info.frame_offset_in_audio(index)?)
-            .map_err(|_| Error::Truncated)?;
+        if self.is_wide() {
+            return Err(Error::Unsupported(
+                "32-bit residual arrays of a 32-bit-sample stream",
+            ));
+        }
         decode_frame_residuals(
             self.audio_region()?,
-            offset,
+            self.frame_offset(index)?,
             self.info.version,
             self.info.channels,
             self.info.frame_blocks(index)?,
         )
+    }
+
+    /// The frame's per-channel PCM together with its prologue, both
+    /// sample widths.
+    fn frame_pcm_and_prologue(&self, index: u32) -> Result<(Vec<Vec<i32>>, FramePrologue)> {
+        if self.is_wide() {
+            let out = decode_frame_residuals_wide(
+                self.audio_region()?,
+                self.frame_offset(index)?,
+                self.info.version,
+                self.info.channels,
+                self.info.frame_blocks(index)?,
+            )?;
+            let pcm = frame_pcm_wide(
+                &out,
+                self.info.version,
+                self.info.compression_level,
+                self.info.channels,
+            )?;
+            return Ok((pcm, out.prologue));
+        }
+        let out = self.frame_residuals(index)?;
+        let prologue = out.prologue;
+        let pcm = if out.silent {
+            out.arrays
+        } else {
+            frame_pcm_at_depth(
+                &out,
+                self.info.version,
+                self.info.compression_level,
+                self.info.channels,
+                self.info.bits_per_sample,
+            )?
+        };
+        if crate::pcm::multichannel_pairs(
+            usize::from(self.info.channels),
+            self.info.bits_per_sample,
+        )
+        .is_none()
+        {
+            // No reference layout exists for this shape (see
+            // `multichannel_pairs`): the unpaired reading stands only
+            // if the frame's own checksum vouches for it.
+            let bytes = interleave_pcm_bytes(&pcm, self.info.bits_per_sample)?;
+            if !prologue.matches_pcm_crc(&bytes) {
+                return Err(Error::Unsupported("seven-channel streams at 16 or 24 bits"));
+            }
+        }
+        Ok((pcm, prologue))
     }
 
     /// Decode frame `index` as far as the staged material allows:
@@ -111,17 +180,21 @@ impl<'a> ApeDecoder<'a> {
     /// arrays for pre-3930 files whose predictor form is outside the
     /// staged material (§6.2).
     pub fn decode_frame(&self, index: u32) -> Result<FrameDecode> {
+        if self.is_wide() {
+            return Ok(FrameDecode::Pcm(self.frame_pcm_and_prologue(index)?.0));
+        }
         let out = self.frame_residuals(index)?;
         if out.silent {
             // All-silent: the residual arrays are the PCM (zeros), one
             // per channel.
             return Ok(FrameDecode::Pcm(out.arrays));
         }
-        match frame_pcm(
+        match frame_pcm_at_depth(
             &out,
             self.info.version,
             self.info.compression_level,
             self.info.channels,
+            self.info.bits_per_sample,
         ) {
             Ok(pcm) => Ok(FrameDecode::Pcm(pcm)),
             Err(Error::NotImplemented) => Ok(FrameDecode::Residuals(out)),
@@ -133,35 +206,16 @@ impl<'a> ApeDecoder<'a> {
     /// [`Self::decode_frame`] this never falls back to residual
     /// arrays: a pre-3930 file surfaces [`Error::NotImplemented`].
     pub fn decode_frame_pcm(&self, index: u32) -> Result<Vec<Vec<i32>>> {
-        let out = self.frame_residuals(index)?;
-        if out.silent {
-            return Ok(out.arrays);
-        }
-        frame_pcm(
-            &out,
-            self.info.version,
-            self.info.compression_level,
-            self.info.channels,
-        )
+        Ok(self.frame_pcm_and_prologue(index)?.0)
     }
 
     /// Decode frame `index` into the stored interleaved PCM byte order
     /// (the §6.9 per-bit-depth layout — what a WAV `data` chunk
     /// carries) and verify it against the frame's stored CRC.
     pub fn decode_frame_bytes(&self, index: u32) -> Result<Vec<u8>> {
-        let out = self.frame_residuals(index)?;
-        let pcm = if out.silent {
-            out.arrays.clone()
-        } else {
-            frame_pcm(
-                &out,
-                self.info.version,
-                self.info.compression_level,
-                self.info.channels,
-            )?
-        };
+        let (pcm, prologue) = self.frame_pcm_and_prologue(index)?;
         let bytes = interleave_pcm_bytes(&pcm, self.info.bits_per_sample)?;
-        if !out.prologue.matches_pcm_crc(&bytes) {
+        if !prologue.matches_pcm_crc(&bytes) {
             return Err(Error::Malformed(
                 "stored frame CRC disagrees with the decoded PCM",
             ));
@@ -183,10 +237,13 @@ impl<'a> ApeDecoder<'a> {
     /// decoded PCM bytes (little-endian sample layout, channels
     /// interleaved — the stored WAV byte order).
     pub fn verify_frame_crc(&self, index: u32, pcm_bytes: &[u8]) -> Result<bool> {
-        Ok(self
-            .frame_residuals(index)?
-            .prologue
-            .matches_pcm_crc(pcm_bytes))
+        let audio = self.audio_region()?;
+        let offset = self.frame_offset(index)?;
+        if audio.len().checked_sub(offset).is_none_or(|a| a < 4) {
+            return Err(Error::Truncated);
+        }
+        let mut input = BitInput::new_le_words(audio, (offset as u64) * 8);
+        Ok(FramePrologue::read(&mut input).matches_pcm_crc(pcm_bytes))
     }
 }
 

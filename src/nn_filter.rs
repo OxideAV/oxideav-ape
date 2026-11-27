@@ -127,6 +127,12 @@ pub struct NnFilter {
     cursor: usize,
     /// Era-A running average of `|out|`.
     avg: i32,
+    /// The same average for the wide (32-bit-sample) steps, where it
+    /// is a 64-bit quantity.
+    avg_wide: i64,
+    /// Weight vector of the wide steps: 32-bit elements (allocated on
+    /// first wide use).
+    m_wide: Vec<i32>,
 }
 
 impl NnFilter {
@@ -154,6 +160,8 @@ impl NnFilter {
             delta: vec![0; NN_WINDOW + order],
             cursor: order,
             avg: 0,
+            avg_wide: 0,
+            m_wide: Vec::new(),
         })
     }
 
@@ -190,6 +198,8 @@ impl NnFilter {
         self.delta.fill(0);
         self.cursor = self.order;
         self.avg = 0;
+        self.avg_wide = 0;
+        self.m_wide.fill(0);
     }
 
     /// §6.5 step 1: the 32-bit wrapping dot product over the last
@@ -261,6 +271,103 @@ impl NnFilter {
             self.delta.copy_within(NN_WINDOW.., 0);
             self.cursor = self.order;
         }
+    }
+
+    /// The wide dot product: 16-bit history against 32-bit weights,
+    /// accumulated in 64 bits; then the sign-sign weight update keyed
+    /// on the 64-bit incoming value.
+    fn dot_and_adapt_wide(&mut self, incoming_sign: i64) -> i64 {
+        if self.m_wide.len() != self.order {
+            self.m_wide = vec![0; self.order];
+        }
+        let base = self.cursor - self.order;
+        let dot = self.input[base..base + self.order]
+            .iter()
+            .zip(&self.m_wide)
+            .map(|(&x, &w)| i64::from(x) * i64::from(w))
+            .sum();
+        let delta = &self.delta[base..base + self.order];
+        match incoming_sign.cmp(&0) {
+            core::cmp::Ordering::Less => {
+                for (w, &d) in self.m_wide.iter_mut().zip(delta) {
+                    *w = w.wrapping_add(i32::from(d));
+                }
+            }
+            core::cmp::Ordering::Greater => {
+                for (w, &d) in self.m_wide.iter_mut().zip(delta) {
+                    *w = w.wrapping_sub(i32::from(d));
+                }
+            }
+            core::cmp::Ordering::Equal => {}
+        }
+        dot
+    }
+
+    /// Steps 4-6 for the wide (32-bit-sample) form. Black-box facts
+    /// (vendor 32-bit streams, every level, frame CRCs as the fitness
+    /// test): the history element still saturates to 16 bits, but the
+    /// weights are 32-bit (a 16-bit weight wraps partway through a
+    /// loud frame and breaks it) and the dot product 64-bit; the
+    /// magnitude gate and the running average are 64-bit; the *sign*
+    /// of the step is read from bit 31 of the signal — the sign of its
+    /// low 32 bits — not from the 64-bit sign. Only era A exists at
+    /// this depth (32-bit samples appear in `>= 3990` streams only).
+    fn push_and_advance_wide(&mut self, signal: i64) {
+        let c = self.cursor;
+        self.input[c] = signal.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+        let a = signal.wrapping_abs();
+        let low = signal as i32;
+        self.delta[c] = if a > self.avg_wide.wrapping_mul(3) {
+            sign_step(low, 32)
+        } else if a > self.avg_wide.wrapping_mul(4) / 3 {
+            sign_step(low, 16)
+        } else if a > 0 {
+            sign_step(low, 8)
+        } else {
+            0
+        };
+        self.avg_wide = self
+            .avg_wide
+            .wrapping_add(a.wrapping_sub(self.avg_wide) / 16);
+        self.delta[c - 1] >>= 1;
+        self.delta[c - 2] >>= 1;
+        self.delta[c - 8] >>= 1;
+        self.cursor += 1;
+        if self.cursor == NN_WINDOW + self.order {
+            self.input.copy_within(NN_WINDOW.., 0);
+            self.delta.copy_within(NN_WINDOW.., 0);
+            self.cursor = self.order;
+        }
+    }
+
+    /// Decode-direction step for 32-bit-sample streams: the §6.5
+    /// expression with a 64-bit dot product, value and output.
+    pub fn decode_wide(&mut self, residual: i64) -> i64 {
+        let dot = self.dot_and_adapt_wide(residual);
+        let rounding = 1i64 << (self.shift - 1);
+        let out = residual.wrapping_add(dot.wrapping_add(rounding) >> self.shift);
+        self.push_and_advance_wide(out);
+        out
+    }
+
+    /// Encode-direction mirror of [`Self::decode_wide`]. The residual
+    /// that keys the weight update depends on the dot product alone,
+    /// so it is formed first.
+    pub fn encode_wide(&mut self, signal: i64) -> i64 {
+        if self.m_wide.len() != self.order {
+            self.m_wide = vec![0; self.order];
+        }
+        let base = self.cursor - self.order;
+        let dot: i64 = self.input[base..base + self.order]
+            .iter()
+            .zip(&self.m_wide)
+            .map(|(&x, &w)| i64::from(x) * i64::from(w))
+            .sum();
+        let rounding = 1i64 << (self.shift - 1);
+        let residual = signal.wrapping_sub(dot.wrapping_add(rounding) >> self.shift);
+        let _ = self.dot_and_adapt_wide(residual);
+        self.push_and_advance_wide(signal);
+        residual
     }
 
     /// Decode-direction step (§6.5): residual in, signal out.

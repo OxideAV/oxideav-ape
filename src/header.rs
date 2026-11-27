@@ -881,6 +881,9 @@ mod tests {
                     Err(Error::InvalidInput(_)) => panic!(
                         "InvalidInput leaked out of parse() at offset {offset}; that variant belongs to the encoder's input validation, not the binary prefix parser"
                     ),
+                    Err(Error::Unsupported(_)) => panic!(
+                        "Unsupported leaked out of parse() at offset {offset}; that variant belongs to the frame decoder, not the binary prefix parser"
+                    ),
                 }
             }
         }

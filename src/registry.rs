@@ -55,6 +55,7 @@ pub fn sample_format_for(bits_per_sample: u16) -> Option<SampleFormat> {
         8 => Some(SampleFormat::U8),
         16 => Some(SampleFormat::S16),
         24 => Some(SampleFormat::S24),
+        32 => Some(SampleFormat::S32),
         _ => None,
     }
 }
@@ -175,6 +176,7 @@ pub fn bits_for_sample_format(format: SampleFormat) -> Option<u16> {
         SampleFormat::U8 => Some(8),
         SampleFormat::S16 => Some(16),
         SampleFormat::S24 => Some(24),
+        SampleFormat::S32 => Some(32),
         _ => None,
     }
 }
@@ -276,7 +278,7 @@ impl FrameworkEncoder {
         let format = params.sample_format.unwrap_or(SampleFormat::S16);
         let bits = bits_for_sample_format(format).ok_or_else(|| {
             CoreError::invalid(format!(
-                "ape stores U8 / S16 / S24 PCM only, got {format:?}"
+                "ape stores U8 / S16 / S24 / S32 PCM only, got {format:?}"
             ))
         })?;
         let opts: ApeEncoderOptions = parse_options(&params.options)?;
@@ -368,7 +370,7 @@ pub fn make_encoder(params: &CodecParameters) -> CoreResult<Box<dyn Encoder>> {
 pub fn register(ctx: &mut RuntimeContext) {
     let mut caps = CodecCapabilities::audio("ape_sw");
     caps.lossless = true;
-    caps.max_channels = Some(2);
+    caps.max_channels = Some(crate::file_header::MAX_CHANNELS);
     ctx.codecs.register(
         CodecInfo::new(CodecId::new(CODEC_ID))
             .capabilities(caps)
@@ -707,7 +709,9 @@ mod tests {
         assert_eq!(sample_format_for(8), Some(SampleFormat::U8));
         assert_eq!(sample_format_for(16), Some(SampleFormat::S16));
         assert_eq!(sample_format_for(24), Some(SampleFormat::S24));
-        assert_eq!(sample_format_for(32), None);
+        assert_eq!(sample_format_for(32), Some(SampleFormat::S32));
+        assert_eq!(sample_format_for(12), None);
+        assert_eq!(bits_for_sample_format(SampleFormat::S32), Some(32));
         for (f, bits) in [
             (SampleFormat::U8, 8u16),
             (SampleFormat::S16, 16),

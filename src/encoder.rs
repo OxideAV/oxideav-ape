@@ -43,7 +43,10 @@ use crate::entropy::ResidualEncoder;
 use crate::error::{Error, Result};
 use crate::frame::{FRAME_ENTROPY_INIT, FRAME_PRIME_PAD_BYTES, FrameFlags, crc32};
 use crate::header::CompressionLevel;
-use crate::pcm::{deinterleave_pcm_bytes, interleave_pcm_bytes, pcm_to_coded_arrays};
+use crate::pcm::{
+    deinterleave_pcm_bytes, interleave_pcm_bytes, pcm_to_coded_arrays_at_depth,
+    pcm_to_coded_arrays_wide,
+};
 use crate::writer::{ENCODER_FILE_VERSION, FileLayout, canonical_wav_header, to_le_word_layout};
 
 /// Default blocks per frame — the value the vendor encoder writes for
@@ -57,11 +60,13 @@ pub const DEFAULT_BLOCKS_PER_FRAME: u32 = 73728;
 pub struct EncoderConfig {
     /// Compression profile — selects the NN cascade (§6.4).
     pub compression_level: CompressionLevel,
-    /// Channel count (1 or 2 — the staged material covers no more).
+    /// Channel count, 1..=32. Three or more channels are coded as
+    /// independent arrays (no inter-channel decorrelation).
     pub channels: u16,
     /// Sample rate in Hz (stored; the codec itself is rate-agnostic).
     pub sample_rate: u32,
-    /// Bits per sample: 8, 16, or 24 (§6.9 reassembly table).
+    /// Bits per sample: 8, 16, 24 or 32 (§6.9 reassembly table; 32
+    /// stores little-endian `i32`).
     pub bits_per_sample: u16,
     /// Blocks (sample frames) per non-final frame.
     pub blocks_per_frame: u32,
@@ -145,11 +150,22 @@ impl EncoderConfig {
     /// Validate the configuration against what the staged material
     /// covers.
     pub fn validate(&self) -> Result<()> {
-        if !(1..=2).contains(&self.channels) {
-            return Err(Error::InvalidInput("channel count outside 1..=2"));
+        if self.channels == 0 || self.channels > crate::file_header::MAX_CHANNELS {
+            return Err(Error::InvalidInput("channel count outside 1..=32"));
         }
-        if !matches!(self.bits_per_sample, 8 | 16 | 24) {
-            return Err(Error::InvalidInput("bits per sample outside {8, 16, 24}"));
+        if crate::pcm::multichannel_pairs(usize::from(self.channels), self.bits_per_sample)
+            .is_none()
+        {
+            // The vendor tool does not decode its own seven-channel
+            // 16 / 24-bit output, so there is no reference layout.
+            return Err(Error::InvalidInput(
+                "seven-channel streams at 16 or 24 bits are not supported",
+            ));
+        }
+        if !matches!(self.bits_per_sample, 8 | 16 | 24 | 32) {
+            return Err(Error::InvalidInput(
+                "bits per sample outside {8, 16, 24, 32}",
+            ));
         }
         if self.blocks_per_frame == 0 || self.blocks_per_frame > crate::frame::MAX_FRAME_BLOCKS {
             return Err(Error::InvalidInput(
@@ -244,17 +260,36 @@ fn entropy_code(arrays: &[Vec<i32>]) -> Result<Vec<u8>> {
                 enc.encode_residual(r)?;
             }
         }
-        [a, b] => {
-            let mut states = [FRAME_ENTROPY_INIT; 2];
-            for i in 0..a.len() {
-                for (ch, arr) in [a, b].into_iter().enumerate() {
-                    enc.reset_state(states[ch]);
+        many => {
+            let mut states = vec![FRAME_ENTROPY_INIT; many.len()];
+            for i in 0..many[0].len() {
+                for (arr, state) in many.iter().zip(states.iter_mut()) {
+                    enc.reset_state(*state);
                     enc.encode_residual(arr[i])?;
-                    states[ch] = enc.running_state();
+                    *state = enc.running_state();
                 }
             }
         }
-        _ => return Err(Error::InvalidInput("more than two coded arrays")),
+    }
+    Ok(enc.finish())
+}
+
+/// [`entropy_code`] for the 64-bit residuals of a 32-bit-sample frame.
+fn entropy_code_wide(arrays: &[Vec<i64>]) -> Result<Vec<u8>> {
+    let mut enc = ResidualEncoder::new(ENCODER_FILE_VERSION, FRAME_ENTROPY_INIT);
+    if let [single] = arrays {
+        for &r in single {
+            enc.encode_residual_wide(r)?;
+        }
+    } else if let Some(first) = arrays.first() {
+        let mut states = vec![FRAME_ENTROPY_INIT; arrays.len()];
+        for i in 0..first.len() {
+            for (arr, state) in arrays.iter().zip(states.iter_mut()) {
+                enc.reset_state(*state);
+                enc.encode_residual_wide(arr[i])?;
+                *state = enc.running_state();
+            }
+        }
     }
     Ok(enc.finish())
 }
@@ -268,14 +303,16 @@ pub fn encode_frame(
     bits_per_sample: u16,
 ) -> Result<EncodedFrame> {
     let blocks = pcm.first().map_or(0, Vec::len);
-    if pcm.is_empty() || pcm.len() > 2 {
-        return Err(Error::InvalidInput("channel count outside 1..=2"));
+    if pcm.is_empty() || pcm.len() > usize::from(crate::file_header::MAX_CHANNELS) {
+        return Err(Error::InvalidInput("channel count outside 1..=32"));
     }
     if pcm.iter().any(|c| c.len() != blocks) {
         return Err(Error::InvalidInput("PCM channels disagree on length"));
     }
-    if !matches!(bits_per_sample, 8 | 16 | 24) {
-        return Err(Error::InvalidInput("bits per sample outside {8, 16, 24}"));
+    if !matches!(bits_per_sample, 8 | 16 | 24 | 32) {
+        return Err(Error::InvalidInput(
+            "bits per sample outside {8, 16, 24, 32}",
+        ));
     }
     if u32::try_from(blocks).is_err() {
         return Err(Error::InvalidInput("frame holds more than 2^32 blocks"));
@@ -290,14 +327,29 @@ pub fn encode_frame(
 
     // The coded arrays: none for a fully-silent frame, one for mono or
     // pseudo-stereo (X = s0, cross term 0 — §6.1), two otherwise.
-    let coded: Vec<Vec<i32>> = if flags.all_silent(channels) {
-        Vec::new()
+    let coded_channels = if flags.all_silent(channels) {
+        &pcm[..0]
     } else if channels == 2 && flags.has(FrameFlags::PSEUDO_STEREO) {
-        pcm_to_coded_arrays(&pcm[..1], ENCODER_FILE_VERSION, level)?
+        &pcm[..1]
     } else {
-        pcm_to_coded_arrays(pcm, ENCODER_FILE_VERSION, level)?
+        pcm
     };
-    let payload = entropy_code(&coded)?;
+    let payload = if coded_channels.is_empty() {
+        entropy_code(&[])?
+    } else if bits_per_sample == 32 {
+        entropy_code_wide(&pcm_to_coded_arrays_wide(
+            coded_channels,
+            ENCODER_FILE_VERSION,
+            level,
+        )?)?
+    } else {
+        entropy_code(&pcm_to_coded_arrays_at_depth(
+            coded_channels,
+            ENCODER_FILE_VERSION,
+            level,
+            bits_per_sample,
+        )?)?
+    };
 
     let crc31 = crc32(&pcm_bytes) >> 1;
     let mut bytes = Vec::with_capacity(8 + FRAME_PRIME_PAD_BYTES + payload.len());
@@ -705,7 +757,23 @@ mod tests {
     #[test]
     fn config_validation() {
         assert!(
-            EncoderConfig::new(CompressionLevel::Fast, 3, 44100, 16)
+            EncoderConfig::new(CompressionLevel::Fast, 33, 44100, 16)
+                .validate()
+                .is_err()
+        );
+        // Seven channels have no reference layout at 16 / 24 bits.
+        assert!(
+            EncoderConfig::new(CompressionLevel::Fast, 7, 44100, 16)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            EncoderConfig::new(CompressionLevel::Fast, 7, 44100, 32)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            EncoderConfig::new(CompressionLevel::Fast, 0, 44100, 16)
                 .validate()
                 .is_err()
         );

@@ -116,6 +116,14 @@ impl RunningState {
         }
     }
 
+    /// The §2.8 `KSum` recurrence for a 64-bit folded value: the
+    /// register is still 32 bits wide and wraps.
+    fn update_wide(&mut self, value: u64) {
+        let gain = value.div_ceil(2) as u32;
+        let decay = self.ksum.wrapping_add(16) >> 5;
+        self.ksum = self.ksum.wrapping_add(gain).wrapping_sub(decay);
+    }
+
     /// §2.7 working bit count for the non-escape old path:
     /// `(k < 1) ? 0 : k - 1`.
     fn temp_k(&self) -> u32 {
@@ -145,6 +153,26 @@ pub const fn fold_residual(residual: i32) -> u32 {
         ((residual as u32) << 1).wrapping_sub(1)
     } else {
         (residual.wrapping_neg() as u32) << 1
+    }
+}
+
+/// §2.9 unfold over a 64-bit folded value (32-bit-sample streams).
+#[inline]
+pub const fn unfold_residual_wide(value: u64) -> i64 {
+    if value & 1 != 0 {
+        ((value >> 1) as i64).wrapping_add(1)
+    } else {
+        ((value >> 1) as i64).wrapping_neg()
+    }
+}
+
+/// Inverse of [`unfold_residual_wide`].
+#[inline]
+pub const fn fold_residual_wide(residual: i64) -> u64 {
+    if residual > 0 {
+        ((residual as u64) << 1).wrapping_sub(1)
+    } else {
+        (residual.wrapping_neg() as u64) << 1
     }
 }
 
@@ -257,6 +285,49 @@ impl<'a> ResidualDecoder<'a> {
         let value = base.wrapping_add(overflow.wrapping_mul(pivot));
         self.state.update(value, false);
         Ok(value)
+    }
+
+    /// Wide form of the §2.6 new path, for 32-bit-sample streams: the
+    /// folded value is formed in 64 bits (`base + overflow * pivot`
+    /// with a 32-bit escaped overflow can pass `2^32` once residuals
+    /// span 33 bits), while the `KSum` register stays 32 bits wide and
+    /// wraps, absorbing the low half of `(value + 1) / 2`. Established
+    /// black-box: with this split a vendor 32-bit frame's payload is
+    /// consumed to its last word and every frame CRC agrees; a 64-bit
+    /// `KSum` desynchronises inside the first frame of full-scale
+    /// noise. Only `>= 3990` streams carry 32-bit samples.
+    fn decode_value_wide(&mut self) -> Result<u64> {
+        if !self.new_path {
+            return Err(Error::Unsupported(
+                "32-bit samples in a stream older than version 3990",
+            ));
+        }
+        let pivot = ksum_pivot(u64::from(self.state.ksum)) as u32;
+        let sym = self.decode_symbol()?;
+        let overflow = if sym == ESCAPE_SYMBOL {
+            let hi = self.rc.decode_bits(16)?;
+            let lo = self.rc.decode_bits(16)?;
+            (hi << 16) | lo
+        } else {
+            sym
+        };
+        let base = if pivot >= 1 << 16 {
+            let (radix_a, split_factor) = pivot_split(pivot);
+            let base_a = self.rc.decode_base(radix_a)?;
+            let base_b = self.rc.decode_base(split_factor)?;
+            u64::from(base_a) * u64::from(split_factor) + u64::from(base_b)
+        } else {
+            u64::from(self.rc.decode_base(pivot)?)
+        };
+        let value = base.wrapping_add(u64::from(overflow) * u64::from(pivot));
+        self.state.update_wide(value);
+        Ok(value)
+    }
+
+    /// Decode one signed residual of a 32-bit-sample stream (the §2.9
+    /// unfold over the 64-bit folded value).
+    pub fn decode_residual_wide(&mut self) -> Result<i64> {
+        Ok(unfold_residual_wide(self.decode_value_wide()?))
     }
 
     /// §2.7 old path.
@@ -373,6 +444,37 @@ impl ResidualEncoder {
             self.rc.encode_base(base, pivot);
         }
         self.state.update(value, false);
+        Ok(())
+    }
+
+    /// Mirror of the wide (32-bit-sample) decode path: a 64-bit folded
+    /// value against the 32-bit wrapping `KSum`.
+    pub fn encode_residual_wide(&mut self, residual: i64) -> Result<()> {
+        if !self.new_path {
+            return Err(Error::Unsupported(
+                "32-bit samples in a stream older than version 3990",
+            ));
+        }
+        let value = fold_residual_wide(residual);
+        let pivot = ksum_pivot(u64::from(self.state.ksum)) as u32;
+        let overflow = u32::try_from(value / u64::from(pivot))
+            .map_err(|_| Error::InvalidInput("residual too wide for the overflow escape"))?;
+        let base = (value % u64::from(pivot)) as u32;
+        if overflow >= ESCAPE_SYMBOL {
+            self.encode_symbol(ESCAPE_SYMBOL)?;
+            self.rc.encode_bits(overflow >> 16, 16);
+            self.rc.encode_bits(overflow & 0xFFFF, 16);
+        } else {
+            self.encode_symbol(overflow)?;
+        }
+        if pivot >= 1 << 16 {
+            let (radix_a, split_factor) = pivot_split(pivot);
+            self.rc.encode_base(base / split_factor, radix_a);
+            self.rc.encode_base(base % split_factor, split_factor);
+        } else {
+            self.rc.encode_base(base, pivot);
+        }
+        self.state.update_wide(value);
         Ok(())
     }
 

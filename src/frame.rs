@@ -193,25 +193,43 @@ pub struct FrameResiduals {
     pub silent: bool,
 }
 
-/// Decode one frame into its residual arrays.
+/// One frame's entropy-layer result for a 32-bit-sample stream, whose
+/// residuals span more than 32 bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WideFrameResiduals {
+    pub(crate) prologue: FramePrologue,
+    pub(crate) arrays: Vec<Vec<i64>>,
+    pub(crate) silent: bool,
+}
+
+/// A frame opened up to its entropy payload: prologue parsed, block
+/// count checked against the bytes present, coder not yet primed.
+struct OpenFrame<'a> {
+    prologue: FramePrologue,
+    input: BitInput<'a>,
+    /// Arrays the payload codes; `0` for a fully-silent frame.
+    coded_arrays: usize,
+    blocks: usize,
+}
+
+/// Parse a frame's prologue and decide its coded layout.
 ///
-/// `audio` is the **whole audio-data region** (the file from
-/// [`crate::file_header::FileInfo::audio_data_offset`] to
-/// [`crate::file_header::FileInfo::audio_data_end`]) — the bit array's
-/// word grid is anchored at its start. `frame_byte_offset` is the
-/// frame's byte offset within that region (`seek[i] - audio_start`);
-/// `blocks` is the frame's audio block count
-/// ([`crate::file_header::FileInfo::frame_blocks`]); `channels` is 1
-/// or 2 (multichannel ≥ 3 is outside the staged material).
-pub fn decode_frame_residuals(
+/// Layout by channel count: mono codes one array; stereo codes two
+/// (one when the pseudo-stereo flag is set, none when both channels
+/// are flagged silent); **three or more channels code one array per
+/// channel**, interleaved per block like the stereo pair. The last
+/// rule is black-box: vendor streams of 3 to 32 channels decode with
+/// every frame CRC agreeing under it, and no such stream in the
+/// measured set carries a flags word, so a flagged frame on more than
+/// two channels is refused rather than guessed at.
+fn open_frame(
     audio: &[u8],
     frame_byte_offset: usize,
-    file_version: u16,
     channels: u16,
     blocks: u32,
-) -> Result<FrameResiduals> {
-    if !(1..=2).contains(&channels) {
-        return Err(Error::Malformed("channel count outside the staged 1..=2"));
+) -> Result<OpenFrame<'_>> {
+    if channels == 0 || channels > crate::file_header::MAX_CHANNELS {
+        return Err(Error::Malformed("channel count outside 1..=32"));
     }
     if blocks > MAX_FRAME_BLOCKS {
         return Err(Error::Malformed("frame block count exceeds the sane bound"));
@@ -225,30 +243,20 @@ pub fn decode_frame_residuals(
     let mut input = BitInput::new_le_words(audio, (frame_byte_offset as u64) * 8);
     let prologue = FramePrologue::read(&mut input);
     let flags = prologue.flags.unwrap_or_default();
-    let n = blocks as usize;
-
-    // Fully-silent frames carry no entropy payload.
-    if flags.all_silent(channels) {
-        return Ok(FrameResiduals {
-            prologue,
-            arrays: vec![vec![0i32; n]; usize::from(channels)],
-            end_bit_pos: input.bit_pos(),
-            silent: true,
-        });
-    }
-
-    // One structural pad byte, then the coder primes off the array.
-    for _ in 0..FRAME_PRIME_PAD_BYTES {
-        input.read_byte();
-    }
-    let rc = RangeDecoder::with_input(input);
-    let mut dec = ResidualDecoder::with_coder(rc, file_version, FRAME_ENTROPY_INIT);
-
-    let coded_arrays = if channels == 2 && !flags.has(FrameFlags::PSEUDO_STEREO) {
-        2usize
-    } else {
-        1usize
+    let coded_arrays = match channels {
+        1 | 2 if flags.all_silent(channels) => 0,
+        1 => 1,
+        2 if flags.has(FrameFlags::PSEUDO_STEREO) => 1,
+        2 => 2,
+        n if flags.0 != 0 => {
+            let _ = n;
+            return Err(Error::Unsupported(
+                "frame flags on a stream of more than two channels",
+            ));
+        }
+        n => usize::from(n),
     };
+    let n = blocks as usize;
     // Every coded value narrows the coder interval by more than a
     // factor of two (the widest model symbol spans under half the
     // 65536 total — §2.5), so `n * coded_arrays` values need at least
@@ -258,29 +266,113 @@ pub fn decode_frame_residuals(
     if needed_bits > (available as u64).saturating_add(u64::from(MAX_OVERRUN_BYTES)) * 8 {
         return Err(Error::Truncated);
     }
-    let mut arrays = vec![Vec::with_capacity(n); coded_arrays];
-    if coded_arrays == 2 {
-        // Per-sample interleave with independent running states.
-        let mut states = [FRAME_ENTROPY_INIT; 2];
+    Ok(OpenFrame {
+        prologue,
+        input,
+        coded_arrays,
+        blocks: n,
+    })
+}
+
+/// Run the entropy layer over an opened frame: `coded_arrays` arrays
+/// interleaved per block over one coder, each with its own running
+/// state (§4.4), every array starting from the §6.10.2 init.
+fn decode_arrays<'a, T>(
+    frame: OpenFrame<'a>,
+    file_version: u16,
+    mut next: impl FnMut(&mut ResidualDecoder<'a>) -> Result<T>,
+) -> Result<(Vec<Vec<T>>, u64)> {
+    let OpenFrame {
+        mut input,
+        coded_arrays,
+        blocks: n,
+        ..
+    } = frame;
+    // One structural pad byte, then the coder primes off the array.
+    for _ in 0..FRAME_PRIME_PAD_BYTES {
+        input.read_byte();
+    }
+    let rc = RangeDecoder::with_input(input);
+    let mut dec = ResidualDecoder::with_coder(rc, file_version, FRAME_ENTROPY_INIT);
+    let mut arrays: Vec<Vec<T>> = (0..coded_arrays).map(|_| Vec::with_capacity(n)).collect();
+    if coded_arrays == 1 {
         for _ in 0..n {
-            for (ch, arr) in arrays.iter_mut().enumerate() {
-                dec.reset_state(states[ch]);
-                arr.push(dec.decode_residual()?);
-                states[ch] = dec.running_state();
-            }
+            arrays[0].push(next(&mut dec)?);
         }
     } else {
+        let mut states = vec![FRAME_ENTROPY_INIT; coded_arrays];
         for _ in 0..n {
-            arrays[0].push(dec.decode_residual()?);
+            for (arr, state) in arrays.iter_mut().zip(states.iter_mut()) {
+                dec.reset_state(*state);
+                arr.push(next(&mut dec)?);
+                *state = dec.running_state();
+            }
         }
     }
     if dec.overrun_bytes() > MAX_OVERRUN_BYTES {
         return Err(Error::Truncated);
     }
+    Ok((arrays, dec.bit_pos()))
+}
+
+/// Decode one frame into its residual arrays.
+///
+/// `audio` is the **whole audio-data region** (the file from
+/// [`crate::file_header::FileInfo::audio_data_offset`] to
+/// [`crate::file_header::FileInfo::audio_data_end`]) — the bit array's
+/// word grid is anchored at its start. `frame_byte_offset` is the
+/// frame's byte offset within that region (`seek[i] - audio_start`);
+/// `blocks` is the frame's audio block count
+/// ([`crate::file_header::FileInfo::frame_blocks`]); `channels` is the
+/// stream's channel count (1..=32).
+pub fn decode_frame_residuals(
+    audio: &[u8],
+    frame_byte_offset: usize,
+    file_version: u16,
+    channels: u16,
+    blocks: u32,
+) -> Result<FrameResiduals> {
+    let frame = open_frame(audio, frame_byte_offset, channels, blocks)?;
+    let prologue = frame.prologue;
+    // Fully-silent frames carry no entropy payload.
+    if frame.coded_arrays == 0 {
+        return Ok(FrameResiduals {
+            prologue,
+            arrays: vec![vec![0i32; frame.blocks]; usize::from(channels)],
+            end_bit_pos: frame.input.bit_pos(),
+            silent: true,
+        });
+    }
+    let (arrays, end_bit_pos) = decode_arrays(frame, file_version, |d| d.decode_residual())?;
     Ok(FrameResiduals {
         prologue,
         arrays,
-        end_bit_pos: dec.bit_pos(),
+        end_bit_pos,
+        silent: false,
+    })
+}
+
+/// [`decode_frame_residuals`] for a 32-bit-sample stream.
+pub(crate) fn decode_frame_residuals_wide(
+    audio: &[u8],
+    frame_byte_offset: usize,
+    file_version: u16,
+    channels: u16,
+    blocks: u32,
+) -> Result<WideFrameResiduals> {
+    let frame = open_frame(audio, frame_byte_offset, channels, blocks)?;
+    let prologue = frame.prologue;
+    if frame.coded_arrays == 0 {
+        return Ok(WideFrameResiduals {
+            prologue,
+            arrays: vec![vec![0i64; frame.blocks]; usize::from(channels)],
+            silent: true,
+        });
+    }
+    let (arrays, _) = decode_arrays(frame, file_version, |d| d.decode_residual_wide())?;
+    Ok(WideFrameResiduals {
+        prologue,
+        arrays,
         silent: false,
     })
 }
@@ -382,9 +474,23 @@ mod tests {
             Err(Error::Malformed(_))
         ));
         assert!(matches!(
-            decode_frame_residuals(&audio, 0, 3990, 3, 4),
+            decode_frame_residuals(&audio, 0, 3990, 33, 4),
             Err(Error::Malformed(_))
         ));
+        // A flags word on more than two channels has no measured
+        // meaning and is refused.
+        let mut flagged = [0u8; 16];
+        flagged[3] = 0x80; // bit 31 of the first word: flags follow
+        flagged[4] = 0x01;
+        assert!(matches!(
+            decode_frame_residuals(&flagged, 0, 3990, 3, 4),
+            Err(Error::Unsupported(_))
+        ));
+        // A block count the bytes present cannot hold.
+        assert_eq!(
+            decode_frame_residuals(&audio, 0, 3990, 2, 4096).unwrap_err(),
+            Error::Truncated
+        );
         assert_eq!(
             decode_frame_residuals(&audio, 14, 3990, 1, 4).unwrap_err(),
             Error::Truncated

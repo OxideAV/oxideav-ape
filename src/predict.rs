@@ -517,6 +517,155 @@ impl ArrayPredictor {
     }
 }
 
+/// The `>= 3950` integer offset predictor (§6.7.1) as it runs on
+/// 32-bit-sample streams. The staged reference describes the 32-bit
+/// register form only; the widths below were established black-box
+/// against vendor 32-bit streams at every level (frame CRCs as the
+/// fitness test, full-scale noise included):
+///
+/// * the incoming value, both history buffers, both dot products, the
+///   combined prediction and the stored pre-stage-1 value are 64-bit
+///   (a 32-bit accumulator or a truncated history element breaks
+///   full-scale streams within a handful of samples);
+/// * the adaptation sign of a history element is read from its low 32
+///   bits (the §6.7.1 sign extraction is a 32-bit operation), not from
+///   its 64-bit sign.
+#[derive(Debug, Clone)]
+struct OffsetPredictorWide {
+    /// Arm A history, lag 0 first.
+    pred_a: [i64; 4],
+    /// Arm B history, lag 0 first.
+    pred_b: [i64; 5],
+    m_a: [i64; 4],
+    m_b: [i64; 5],
+    last_a: i64,
+    /// State of the compress-direction first-order filter on the cross
+    /// term.
+    cross_state: i64,
+}
+
+impl OffsetPredictorWide {
+    fn new() -> Self {
+        OffsetPredictorWide {
+            pred_a: [0; 4],
+            pred_b: [0; 5],
+            m_a: OFFSET_WEIGHT_SEEDS.map(i64::from),
+            m_b: [0; 5],
+            last_a: 0,
+            cross_state: 0,
+        }
+    }
+
+    /// Push the block's history and return the combined prediction
+    /// term `(A + (B >> 1)) >> 10`.
+    #[inline]
+    fn push_and_predict(&mut self, cross: i64) -> i64 {
+        self.pred_a.copy_within(0..3, 1);
+        self.pred_a[0] = self.last_a;
+        self.pred_a[1] = self.pred_a[0].wrapping_sub(self.pred_a[1]);
+        self.pred_b.copy_within(0..4, 1);
+        self.pred_b[0] = cross.wrapping_sub(self.cross_state.wrapping_mul(31) >> 5);
+        self.cross_state = cross;
+        self.pred_b[1] = self.pred_b[0].wrapping_sub(self.pred_b[1]);
+        let mut a = 0i64;
+        for (p, w) in self.pred_a.iter().zip(&self.m_a) {
+            a = a.wrapping_add(p.wrapping_mul(*w));
+        }
+        let mut b = 0i64;
+        for (p, w) in self.pred_b.iter().zip(&self.m_b) {
+            b = b.wrapping_add(p.wrapping_mul(*w));
+        }
+        a.wrapping_add(b >> 1) >> COMBINE_SHIFT_3950
+    }
+
+    /// Unit-step sign-sign update keyed on the sign of `v`.
+    #[inline]
+    fn adapt(&mut self, v: i64) {
+        let dir = v.signum();
+        if dir == 0 {
+            return;
+        }
+        for (w, p) in self.m_a.iter_mut().zip(&self.pred_a) {
+            *w = w.wrapping_sub(dir * i64::from(sign_flag(*p as i32)));
+        }
+        for (w, p) in self.m_b.iter_mut().zip(&self.pred_b) {
+            *w = w.wrapping_sub(dir * i64::from(sign_flag(*p as i32)));
+        }
+    }
+
+    fn step(&mut self, v: i64, cross: i64) -> i64 {
+        let current = v.wrapping_add(self.push_and_predict(cross));
+        self.adapt(v);
+        self.last_a = current;
+        current
+    }
+
+    fn step_encode(&mut self, current: i64, cross: i64) -> i64 {
+        let v = current.wrapping_sub(self.push_and_predict(cross));
+        self.adapt(v);
+        self.last_a = current;
+        v
+    }
+}
+
+/// The per-coded-array chain of §6.3 for 32-bit-sample streams: the
+/// same three stages as [`ArrayPredictor`], on 64-bit values (see
+/// [`OffsetPredictorWide`] and [`NnFilter::decode_wide`] for the
+/// measured widths).
+#[derive(Debug, Clone)]
+pub struct WideArrayPredictor {
+    nn: Vec<NnFilter>,
+    offset: OffsetPredictorWide,
+    /// State of the outer scaled first-order stage (§6.8).
+    output: i64,
+}
+
+impl WideArrayPredictor {
+    /// Build the chain for one coded array. 32-bit samples exist only
+    /// in the `>= 3950` predictor form.
+    pub fn new(version: u16, level: CompressionLevel) -> Result<Self> {
+        if version < CROSS_TERM_VERSION {
+            return Err(Error::Unsupported(
+                "32-bit samples in a stream older than version 3950",
+            ));
+        }
+        let cascade = FilterCascade::for_level(level);
+        let mut nn = Vec::with_capacity(cascade.len());
+        for stage in cascade.stages().iter().rev() {
+            if stage.order != 0 {
+                nn.push(NnFilter::for_stage(*stage, version, level)?);
+            }
+        }
+        Ok(WideArrayPredictor {
+            nn,
+            offset: OffsetPredictorWide::new(),
+            output: 0,
+        })
+    }
+
+    /// Decode one value: entropy residual in, channel signal out.
+    pub fn decode(&mut self, residual: i64, cross: i64) -> i64 {
+        let mut v = residual;
+        for f in &mut self.nn {
+            v = f.decode_wide(v);
+        }
+        let current = self.offset.step(v, cross);
+        self.output = current.wrapping_add(self.output.wrapping_mul(31) >> 5);
+        self.output
+    }
+
+    /// Encode mirror of [`Self::decode`].
+    pub fn encode(&mut self, signal: i64, cross: i64) -> i64 {
+        let current = signal.wrapping_sub(self.output.wrapping_mul(31) >> 5);
+        self.output = signal;
+        let mut v = self.offset.step_encode(current, cross);
+        for f in self.nn.iter_mut().rev() {
+            v = f.encode_wide(v);
+        }
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

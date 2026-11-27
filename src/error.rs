@@ -78,6 +78,10 @@ pub enum Error {
     /// derived-quantity rules define as a non-finalised (truncated)
     /// encode and treat as an error.
     NonFinalized,
+    /// The stream is well-formed but uses a feature this crate does
+    /// not decode (the payload names it): a channel layout or sample
+    /// depth outside the supported set for the stream's version.
+    Unsupported(&'static str),
     /// The encoder was handed input it cannot represent in the stream
     /// it is configured to write (an unsupported channel count or bit
     /// depth, a sample outside the bit depth's range, ragged channel
@@ -121,6 +125,9 @@ impl core::fmt::Display for Error {
             Error::NonFinalized => f.write_str(
                 "oxideav-ape: non-finalised file (total_frames == 0 marks a truncated encode)",
             ),
+            Error::Unsupported(what) => {
+                write!(f, "oxideav-ape: unsupported stream feature — {what}")
+            }
             Error::InvalidInput(what) => {
                 write!(f, "oxideav-ape: encoder input rejected — {what}")
             }
