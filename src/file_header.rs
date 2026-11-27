@@ -64,6 +64,19 @@ pub const OLD_HEADER_LEN: usize = 32;
 /// carries none (§1.7: `CREATE_WAV_HEADER` → 44).
 pub const SYNTHESISED_WAV_HEADER_LEN: u32 = 44;
 
+/// Largest channel count the header parser accepts. The staged layout
+/// stores the count in 16 bits and names no ceiling; this bound keeps a
+/// corrupt header from sizing per-channel state by an arbitrary field
+/// (decode support is narrower still — see [`crate::decoder`]).
+pub const MAX_CHANNELS: u16 = 32;
+
+/// Largest blocks-per-frame value the header parser accepts: 64 × the
+/// 73728-block base frame, four times the largest value any documented
+/// encoder profile writes (§1.4: 1179648 at level 5000). The bound
+/// keeps one frame's sample storage proportionate whatever the header
+/// claims.
+pub const MAX_BLOCKS_PER_FRAME: u32 = 73728 * 64;
+
 /// §1.6 format-flags bitmask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FormatFlags(pub u16);
@@ -168,6 +181,17 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Decode a little-endian `u32` table (a trailing partial entry is
+/// dropped — the new-era seek table size need not be a multiple of 4).
+fn le_u32_table(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
+}
+
 /// Unified per-version view of everything the header/tail layout pins,
 /// for both eras.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +248,11 @@ pub struct FileInfo {
     /// struct can only be built by parsing — keeps the derived audio
     /// region and the buffer in lockstep).
     data_len: usize,
+    /// Validated start of each of the `total_frames` frames, as a byte
+    /// offset from the first frame-data byte (strictly increasing).
+    /// Private: the public [`seek_table`](Self::seek_table) is the raw
+    /// stored table, this is what frame slicing trusts.
+    frame_starts: Vec<u64>,
 }
 
 impl FileInfo {
@@ -298,13 +327,10 @@ impl FileInfo {
         let sample_rate = r.u32()?;
         r.skip(desc.header_bytes as usize - NEW_HEADER_LEN)?;
 
-        // Seek table: u32[seek_table_bytes / 4].
-        let seek_elements = (desc.seek_table_bytes / 4) as usize;
-        let mut seek_table = Vec::with_capacity(seek_elements.min(1 << 20));
-        for _ in 0..seek_elements {
-            seek_table.push(r.u32()?);
-        }
-        r.skip((desc.seek_table_bytes % 4) as usize)?;
+        // Seek table: u32[seek_table_bytes / 4]. The whole table must
+        // lie inside the buffer before anything is sized by it.
+        let seek_bytes = r.take(desc.seek_table_bytes as usize)?;
+        let seek_table = le_u32_table(seek_bytes);
 
         // Stored WAV header blob.
         let wav_header = r.take(desc.header_data_bytes as usize)?.to_vec();
@@ -312,6 +338,31 @@ impl FileInfo {
         if total_frames == 0 {
             return Err(Error::NonFinalized);
         }
+        validate_sound_params(
+            channels,
+            sample_rate,
+            bits_per_sample,
+            blocks_per_frame,
+            final_frame_blocks,
+        )?;
+        let audio_data_offset = r.pos;
+        let audio_data_len = desc.frame_data_len();
+        // Every later offset computation is `audio_data_offset + x` for
+        // `x <= audio_data_len + terminating_data_bytes`: prove it fits
+        // once, here.
+        (audio_data_offset as u64)
+            .checked_add(audio_data_len)
+            .and_then(|end| end.checked_add(u64::from(desc.terminating_data_bytes)))
+            .ok_or(Error::Malformed(
+                "frame-data length overflows the file offset space",
+            ))?;
+        let frame_starts = validate_seek_table(
+            &seek_table,
+            total_frames,
+            audio_data_offset,
+            junk,
+            Some(audio_data_len),
+        )?;
         Ok(FileInfo {
             junk_bytes: junk,
             version,
@@ -327,12 +378,13 @@ impl FileInfo {
             seek_table,
             seek_bit_table: None,
             wav_header,
-            audio_data_offset: r.pos,
-            audio_data_len: desc.frame_data_len(),
+            audio_data_offset,
+            audio_data_len,
             terminating_data_bytes: desc.terminating_data_bytes,
             file_md5: Some(desc.file_md5),
             descriptor: Some(desc),
             data_len: data.len(),
+            frame_starts,
         })
     }
 
@@ -364,10 +416,14 @@ impl FileInfo {
         } else {
             r.take(wav_header_bytes as usize)?.to_vec()
         };
-        let mut seek_table = Vec::with_capacity(seek_elements.min(1 << 20));
-        for _ in 0..seek_elements {
-            seek_table.push(r.u32()?);
-        }
+        // The whole seek byte table must lie inside the buffer before
+        // anything is sized by the declared element count.
+        let seek_bytes = r.take(
+            seek_elements
+                .checked_mul(4)
+                .ok_or(Error::Malformed("seek-element count overflows"))?,
+        )?;
+        let seek_table = le_u32_table(seek_bytes);
         let seek_bit_table = if version <= SEEK_BIT_TABLE_MAX_VERSION {
             Some(r.take(seek_elements)?.to_vec())
         } else {
@@ -377,12 +433,27 @@ impl FileInfo {
         if total_frames == 0 {
             return Err(Error::NonFinalized);
         }
+        let bits_per_sample = format_flags.bits_per_sample_old();
+        let blocks_per_frame = old_blocks_per_frame(version, compression_level);
+        validate_sound_params(
+            channels,
+            sample_rate,
+            bits_per_sample,
+            blocks_per_frame,
+            final_frame_blocks,
+        )?;
         let audio_data_offset = r.pos;
         // The flat header stores no frame-data byte count; derive it
         // from the buffer remainder minus the terminating blob.
         let audio_data_len = (data.len() as u64)
             .saturating_sub(audio_data_offset as u64)
             .saturating_sub(u64::from(terminating_bytes));
+        // No stored payload length to hold the entries against (the
+        // derived one shrinks with a head-only buffer), so only the
+        // anchor and the ordering are checked here; frame slicing
+        // bounds every range against the buffer it is handed.
+        let frame_starts =
+            validate_seek_table(&seek_table, total_frames, audio_data_offset, junk, None)?;
         Ok(FileInfo {
             junk_bytes: junk,
             version,
@@ -390,8 +461,8 @@ impl FileInfo {
             format_flags,
             channels,
             sample_rate,
-            bits_per_sample: format_flags.bits_per_sample_old(),
-            blocks_per_frame: old_blocks_per_frame(version, compression_level),
+            bits_per_sample,
+            blocks_per_frame,
             final_frame_blocks,
             total_frames,
             peak_level,
@@ -404,6 +475,7 @@ impl FileInfo {
             file_md5: None,
             descriptor: None,
             data_len: data.len(),
+            frame_starts,
         })
     }
 
@@ -418,10 +490,36 @@ impl FileInfo {
     }
 
     /// §1.7 `nTotalBlocks`: `(total_frames - 1) * blocks_per_frame +
-    /// final_frame_blocks` (parse already rejects `total_frames == 0`).
+    /// final_frame_blocks` (`0` for a zero frame count, which parsing
+    /// rejects). Total: the product of two 32-bit fields plus a third
+    /// cannot leave 64 bits.
     pub fn total_blocks(&self) -> u64 {
-        u64::from(self.total_frames - 1) * u64::from(self.blocks_per_frame)
-            + u64::from(self.final_frame_blocks)
+        match self.total_frames.checked_sub(1) {
+            Some(full) => {
+                u64::from(full) * u64::from(self.blocks_per_frame)
+                    + u64::from(self.final_frame_blocks)
+            }
+            None => 0,
+        }
+    }
+
+    /// Stream duration in microseconds (`total_blocks / sample_rate`),
+    /// rounded down; `None` when the header carries a zero sample rate
+    /// (parsing rejects that, so a parsed value always yields `Some`)
+    /// or the result leaves 64 bits.
+    pub fn duration_micros(&self) -> Option<u64> {
+        if self.sample_rate == 0 {
+            return None;
+        }
+        let micros = u128::from(self.total_blocks()) * 1_000_000 / u128::from(self.sample_rate);
+        u64::try_from(micros).ok()
+    }
+
+    /// Total decoded PCM size in bytes (`total_blocks * block_align`),
+    /// `None` when it leaves 64 bits.
+    pub fn pcm_bytes(&self) -> Option<u64> {
+        self.total_blocks()
+            .checked_mul(u64::from(self.block_align()))
     }
 
     /// §1.7 `nWAVHeaderBytes`: the synthesised 44 when the stream
@@ -430,7 +528,7 @@ impl FileInfo {
         if self.format_flags.has(FormatFlags::CREATE_WAV_HEADER) {
             SYNTHESISED_WAV_HEADER_LEN
         } else {
-            self.wav_header.len() as u32
+            u32::try_from(self.wav_header.len()).unwrap_or(u32::MAX)
         }
     }
 
@@ -440,47 +538,152 @@ impl FileInfo {
         if index >= self.total_frames {
             return Err(Error::Malformed("frame index past total_frames"));
         }
-        Ok(if index + 1 == self.total_frames {
+        Ok(if index == self.total_frames - 1 {
             self.final_frame_blocks
         } else {
             self.blocks_per_frame
         })
     }
 
-    /// Absolute end of the compressed frame payload within the parsed
-    /// buffer.
-    pub fn audio_data_end(&self) -> u64 {
-        self.audio_data_offset as u64 + self.audio_data_len
-    }
-
-    /// Byte range `[start, end)` of frame `index` within the parsed
-    /// buffer, from the seek table (absolute per-frame byte offsets;
-    /// the last frame runs to the end of the frame payload).
-    pub fn frame_byte_range(&self, index: u32) -> Result<(u64, u64)> {
-        let i = index as usize;
+    /// Index of the first block of frame `index` within the stream
+    /// (`index * blocks_per_frame`).
+    pub fn frame_first_block(&self, index: u32) -> Result<u64> {
         if index >= self.total_frames {
             return Err(Error::Malformed("frame index past total_frames"));
         }
-        let start = u64::from(
-            *self
-                .seek_table
-                .get(i)
-                .ok_or(Error::Malformed("seek table shorter than total_frames"))?,
-        );
-        let end = match self.seek_table.get(i + 1) {
-            Some(&next) if u64::from(next) <= self.audio_data_end() => u64::from(next),
-            _ => self.audio_data_end(),
-        };
-        if start < self.audio_data_offset as u64 || end < start {
-            return Err(Error::Malformed("seek table entry outside frame payload"));
+        Ok(u64::from(index) * u64::from(self.blocks_per_frame))
+    }
+
+    /// The frame holding block `block` and the block's offset inside
+    /// it; `None` past the end of the stream.
+    pub fn locate_block(&self, block: u64) -> Option<(u32, u32)> {
+        if block >= self.total_blocks() || self.blocks_per_frame == 0 {
+            return None;
         }
+        let per = u64::from(self.blocks_per_frame);
+        let frame = u32::try_from(block / per).ok()?;
+        Some((frame, (block % per) as u32))
+    }
+
+    /// Absolute end of the compressed frame payload within the parsed
+    /// buffer. Saturating; parsing proves the sum fits.
+    pub fn audio_data_end(&self) -> u64 {
+        (self.audio_data_offset as u64).saturating_add(self.audio_data_len)
+    }
+
+    /// Byte range `[start, end)` of frame `index` within the parsed
+    /// buffer, from the validated seek table (the last frame runs to
+    /// the end of the frame payload). A stream whose payload the
+    /// buffer cuts short yields ranges past the buffer end; callers
+    /// slicing by them must bound against their own buffer.
+    pub fn frame_byte_range(&self, index: u32) -> Result<(u64, u64)> {
+        if index >= self.total_frames {
+            return Err(Error::Malformed("frame index past total_frames"));
+        }
+        let i = index as usize;
+        let base = self.audio_data_offset as u64;
+        let rel = *self
+            .frame_starts
+            .get(i)
+            .ok_or(Error::Malformed("seek table shorter than total_frames"))?;
+        let start = base.saturating_add(rel);
+        let end = match self.frame_starts.get(i + 1) {
+            Some(&next) => base.saturating_add(next),
+            None => self.audio_data_end().max(start),
+        };
         Ok((start, end))
+    }
+
+    /// Byte offset of frame `index` from the first frame-data byte.
+    pub fn frame_offset_in_audio(&self, index: u32) -> Result<u64> {
+        self.frame_starts
+            .get(index as usize)
+            .copied()
+            .filter(|_| index < self.total_frames)
+            .ok_or(Error::Malformed("frame index past total_frames"))
     }
 
     /// Length of the buffer the info was parsed from.
     pub fn data_len(&self) -> usize {
         self.data_len
     }
+}
+
+/// Header-level sanity of the sound parameters and frame geometry, both
+/// eras: every value a later stage sizes storage or divides by.
+fn validate_sound_params(
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    blocks_per_frame: u32,
+    final_frame_blocks: u32,
+) -> Result<()> {
+    if channels == 0 || channels > MAX_CHANNELS {
+        return Err(Error::Malformed("channel count outside 1..=32"));
+    }
+    if sample_rate == 0 {
+        return Err(Error::Malformed("sample rate is zero"));
+    }
+    if !matches!(bits_per_sample, 8 | 16 | 24 | 32) {
+        return Err(Error::Malformed("bits per sample outside {8, 16, 24, 32}"));
+    }
+    if blocks_per_frame == 0 || blocks_per_frame > MAX_BLOCKS_PER_FRAME {
+        return Err(Error::Malformed(
+            "blocks per frame outside the accepted range",
+        ));
+    }
+    if final_frame_blocks > blocks_per_frame {
+        return Err(Error::Malformed(
+            "final frame holds more blocks than a full frame",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the first `total_frames` seek entries and turn them into
+/// offsets from the first frame-data byte.
+///
+/// The entries are file offsets of each frame's first byte. Entry 0
+/// must address the first frame-data byte — counted either from the
+/// start of the buffer or from the `'MAC '` magic (the two readings
+/// differ only for a file with a junk prefix, and frame positions are
+/// taken relative to entry 0 so both resolve identically). The entries
+/// must be strictly increasing, and when the header stores the payload
+/// length (`audio_len`) every frame must start inside it.
+fn validate_seek_table(
+    seek_table: &[u32],
+    total_frames: u32,
+    audio_data_offset: usize,
+    junk: usize,
+    audio_len: Option<u64>,
+) -> Result<Vec<u64>> {
+    let n = total_frames as usize;
+    let entries = seek_table
+        .get(..n)
+        .ok_or(Error::Malformed("seek table shorter than total_frames"))?;
+    let first = u64::from(entries[0]);
+    let absolute = audio_data_offset as u64;
+    let from_magic = absolute - junk as u64;
+    if first != absolute && first != from_magic {
+        return Err(Error::Malformed(
+            "first seek entry does not address the frame data",
+        ));
+    }
+    let mut starts = Vec::with_capacity(n);
+    let mut prev = None;
+    for &e in entries {
+        let e = u64::from(e);
+        if prev.is_some_and(|p| e <= p) {
+            return Err(Error::Malformed("seek table is not strictly increasing"));
+        }
+        prev = Some(e);
+        let rel = e - first;
+        if audio_len.is_some_and(|len| rel >= len.max(1)) {
+            return Err(Error::Malformed("seek table entry outside frame payload"));
+        }
+        starts.push(rel);
+    }
+    Ok(starts)
 }
 
 /// §1.4 old-era blocks-per-frame derivation: 9216, promoted to 73728
@@ -701,18 +904,7 @@ mod tests {
     #[test]
     fn junk_prefix_is_skipped_and_recorded() {
         let audio_start = (DESCRIPTOR_LEN + NEW_HEADER_LEN + 4) as u32;
-        let inner = build_new_era(
-            3990,
-            3000,
-            0,
-            64,
-            64,
-            &[audio_start + 10],
-            b"",
-            &[0; 8],
-            0,
-            0,
-        );
+        let inner = build_new_era(3990, 3000, 0, 64, 64, &[audio_start], b"", &[0; 8], 0, 0);
         let mut file = b"ID3\x04\x00junkjunk".to_vec();
         let junk = file.len();
         file.extend_from_slice(&inner);
@@ -722,6 +914,22 @@ mod tests {
         // The audio offset is absolute within the parsed buffer:
         // junk + descriptor + header + one seek entry.
         assert_eq!(info.audio_data_offset, junk + audio_start as usize);
+        assert_eq!(
+            info.frame_byte_range(0).unwrap(),
+            (
+                (junk + audio_start as usize) as u64,
+                (junk + audio_start as usize + 8) as u64
+            )
+        );
+        // A table counted from the start of the buffer resolves to the
+        // same frame position.
+        let at = junk + DESCRIPTOR_LEN + NEW_HEADER_LEN;
+        file[at..at + 4].copy_from_slice(&le32(junk as u32 + audio_start));
+        let info2 = FileInfo::parse(&file).unwrap();
+        assert_eq!(
+            info2.frame_byte_range(0).unwrap(),
+            info.frame_byte_range(0).unwrap()
+        );
     }
 
     #[test]
@@ -729,12 +937,12 @@ mod tests {
         // Flags: peak level + seek elements + stored WAV header.
         let flags = FormatFlags::HAS_PEAK_LEVEL | FormatFlags::HAS_SEEK_ELEMENTS;
         let payload = [0x33u8; 30];
-        let file = build_old_era(3920, 2000, flags, 2, 77, b"RIFFRIFF", &[100, 115], &payload);
+        let file = build_old_era(3920, 2000, flags, 2, 77, b"RIFFRIFF", &[56, 71], &payload);
         let info = FileInfo::parse(&file).unwrap();
         assert_eq!(info.version, 3920);
         assert_eq!(info.compression_level, CompressionLevel::Normal);
         assert_eq!(info.peak_level, Some(31000));
-        assert_eq!(info.seek_table, vec![100, 115]);
+        assert_eq!(info.seek_table, vec![56, 71]);
         assert_eq!(info.seek_bit_table, None, "3920 > 3800: no bit table");
         assert_eq!(info.wav_header, b"RIFFRIFF");
         assert_eq!(info.bits_per_sample, 16);
@@ -754,7 +962,7 @@ mod tests {
 
     #[test]
     fn old_era_seek_bit_table_present_at_or_below_3800() {
-        let file = build_old_era(3800, 1000, 0, 3, 9, b"", &[50, 60, 70], &[0; 25]);
+        let file = build_old_era(3800, 1000, 0, 3, 9, b"", &[47, 57, 67], &[0; 25]);
         let info = FileInfo::parse(&file).unwrap();
         assert_eq!(info.seek_bit_table, Some(vec![3, 3, 3]));
         assert_eq!(info.blocks_per_frame, 9216, "3800 fast stays 9216");
@@ -772,7 +980,7 @@ mod tests {
             1,
             5,
             b"IGNORED!",
-            &[44],
+            &[36],
             &[0; 10],
         );
         let info = FileInfo::parse(&file).unwrap();
@@ -791,7 +999,7 @@ mod tests {
             // 8-bit wins when both obsolete flags are set.
             (FormatFlags::EIGHT_BIT | FormatFlags::TWENTY_FOUR_BIT, 8),
         ] {
-            let file = build_old_era(3920, 2000, flags, 1, 1, b"", &[40], &[0; 6]);
+            let file = build_old_era(3920, 2000, flags, 1, 1, b"", &[36], &[0; 6]);
             let info = FileInfo::parse(&file).unwrap();
             assert_eq!(info.bits_per_sample, bits, "flags {flags:#x}");
         }
@@ -837,7 +1045,7 @@ mod tests {
             }
         }
         // Same walk for the old era.
-        let full_old = build_old_era(3820, 2000, 0, 2, 2, b"hdr", &[50, 55], &[0; 9]);
+        let full_old = build_old_era(3820, 2000, 0, 2, 2, b"hdr", &[43, 48], &[0; 9]);
         for len in 0..full_old.len() {
             match FileInfo::parse(&full_old[..len]) {
                 Ok(_) => {}
@@ -853,15 +1061,207 @@ mod tests {
     }
 
     #[test]
-    fn frame_range_guards_reject_bad_seek_geometry() {
+    fn bad_seek_geometry_is_rejected_at_parse() {
         let audio_start = (DESCRIPTOR_LEN + NEW_HEADER_LEN + 8) as u32;
-        // Seek entry pointing before the audio region.
-        let file = build_new_era(3990, 2000, 0, 64, 4, &[4, audio_start], b"", &[0; 10], 0, 0);
-        let info = FileInfo::parse(&file).unwrap();
-        assert!(matches!(info.frame_byte_range(0), Err(Error::Malformed(_))));
-        // Index past the frame count.
+        let parse = |seek: &[u32]| {
+            FileInfo::parse(&build_new_era(
+                3990, 2000, 0, 64, 4, seek, b"", &[0; 10], 0, 0,
+            ))
+        };
+        // Entry 0 not at the frame data.
+        assert_eq!(
+            parse(&[4, audio_start]).unwrap_err(),
+            Error::Malformed("first seek entry does not address the frame data")
+        );
+        // Entries going backwards or repeating.
+        for bad in [[audio_start, audio_start], [audio_start, audio_start - 1]] {
+            assert_eq!(
+                parse(&bad).unwrap_err(),
+                Error::Malformed("seek table is not strictly increasing")
+            );
+        }
+        // A frame starting at or past the declared payload end.
+        assert_eq!(
+            parse(&[audio_start, audio_start + 10]).unwrap_err(),
+            Error::Malformed("seek table entry outside frame payload")
+        );
+        // The well-formed neighbour parses, and out-of-range frame
+        // indices are errors, not panics.
+        let info = parse(&[audio_start, audio_start + 9]).unwrap();
+        assert_eq!(
+            info.frame_byte_range(1).unwrap(),
+            (u64::from(audio_start) + 9, u64::from(audio_start) + 10)
+        );
         assert!(matches!(info.frame_byte_range(9), Err(Error::Malformed(_))));
         assert!(matches!(info.frame_blocks(9), Err(Error::Malformed(_))));
+        assert!(matches!(
+            info.frame_offset_in_audio(2),
+            Err(Error::Malformed(_))
+        ));
+        assert_eq!(info.locate_block(0), Some((0, 0)));
+        assert_eq!(info.locate_block(64 + 3), Some((1, 3)));
+        assert_eq!(info.locate_block(64 + 4), None);
+    }
+
+    /// Overwrite one little-endian field of a well-formed new-era head.
+    fn patched(file: &[u8], offset: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut f = file.to_vec();
+        f[offset..offset + bytes.len()].copy_from_slice(bytes);
+        f
+    }
+
+    #[test]
+    fn header_fields_are_validated_at_parse() {
+        let audio_start = (DESCRIPTOR_LEN + NEW_HEADER_LEN + 4) as u32;
+        let good = build_new_era(3990, 2000, 0, 64, 4, &[audio_start], b"", &[0; 12], 0, 0);
+        assert!(FileInfo::parse(&good).is_ok());
+        let h = DESCRIPTOR_LEN; // start of the §1.2 header block
+        let cases: [(usize, Vec<u8>, &str); 9] = [
+            (h + 18, le16(0).to_vec(), "channel count outside 1..=32"),
+            (h + 18, le16(33).to_vec(), "channel count outside 1..=32"),
+            (h + 20, le32(0).to_vec(), "sample rate is zero"),
+            (
+                h + 16,
+                le16(6144).to_vec(),
+                "bits per sample outside {8, 16, 24, 32}",
+            ),
+            (
+                h + 16,
+                le16(0).to_vec(),
+                "bits per sample outside {8, 16, 24, 32}",
+            ),
+            (
+                h + 4,
+                le32(0).to_vec(),
+                "blocks per frame outside the accepted range",
+            ),
+            (
+                h + 4,
+                le32(MAX_BLOCKS_PER_FRAME + 1).to_vec(),
+                "blocks per frame outside the accepted range",
+            ),
+            (
+                h + 8,
+                le32(65).to_vec(),
+                "final frame holds more blocks than a full frame",
+            ),
+            (
+                24,
+                [0xFF; 8].to_vec(),
+                "frame-data length overflows the file offset space",
+            ),
+        ];
+        for (offset, bytes, what) in cases {
+            assert_eq!(
+                FileInfo::parse(&patched(&good, offset, &bytes)).unwrap_err(),
+                Error::Malformed(what),
+                "field at {offset}"
+            );
+        }
+        // An unknown level is its own typed error.
+        assert_eq!(
+            FileInfo::parse(&patched(&good, h, &le16(1234))).unwrap_err(),
+            Error::UnknownCompressionLevel(1234)
+        );
+        // A seek table or WAV blob larger than the buffer is a clean
+        // truncation, whatever size it claims.
+        for offset in [16usize, 20] {
+            assert_eq!(
+                FileInfo::parse(&patched(&good, offset, &le32(u32::MAX))).unwrap_err(),
+                Error::Truncated
+            );
+        }
+        // More frames than seek entries.
+        assert_eq!(
+            FileInfo::parse(&patched(&good, h + 12, &le32(2))).unwrap_err(),
+            Error::Malformed("seek table shorter than total_frames")
+        );
+    }
+
+    /// The 89-byte hostile header an outside fuzzer reported: one junk
+    /// byte, version 3990, a frame-data length of
+    /// `0xFFFF_FFFF_FFFF_FFFF` (so `offset + len` left 64 bits), 14336
+    /// frames, sample rate 0, channel count 0, 6144 bits per sample.
+    const OVERFLOWING_HEADER: [u8; 89] = [
+        0x62, 0x4d, 0x41, 0x43, 0x20, 0x96, 0x0f, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x18, 0x00,
+        0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0xa5, 0x25, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
+        0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xd0, 0x07, 0x00, 0x00, 0x00, 0x41, 0x43,
+        0x20, 0x1e, 0x96, 0x0f, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x1e, 0x96, 0x0f, 0x00, 0x00, 0x38, 0x04, 0x00, 0x00, 0x18, 0x00, 0x41,
+    ];
+
+    #[test]
+    fn overflowing_frame_data_length_is_a_typed_error() {
+        // Parsing refuses it outright, so no accessor ever sees the
+        // overflowing length; the decoder facade refuses it too.
+        assert!(matches!(
+            FileInfo::parse(&OVERFLOWING_HEADER),
+            Err(Error::Malformed(_))
+        ));
+        assert!(matches!(
+            crate::ApeDecoder::new(&OVERFLOWING_HEADER),
+            Err(Error::Malformed(_))
+        ));
+        // Every truncation and every single-byte corruption of it is
+        // an error or a parse, never a panic, and whatever parses has
+        // total accessors.
+        for len in 0..OVERFLOWING_HEADER.len() {
+            let _ = FileInfo::parse(&OVERFLOWING_HEADER[..len]);
+        }
+        for pos in 0..OVERFLOWING_HEADER.len() {
+            for v in [0u8, 1, 0x7F, 0x80, 0xFF] {
+                let mut f = OVERFLOWING_HEADER;
+                f[pos] = v;
+                if let Ok(info) = FileInfo::parse(&f) {
+                    let _ = info.audio_data_end();
+                    let _ = info.total_blocks();
+                    let _ = info.duration_micros();
+                    let _ = info.pcm_bytes();
+                    let _ = info.block_align();
+                    let _ = info.frame_byte_range(0);
+                    if let Ok(dec) = crate::ApeDecoder::from_parsed(&f, info) {
+                        let _ = dec.decode_frame_pcm(0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accessors_are_total_on_extreme_but_valid_headers() {
+        // The largest frame-data length that still fits, with the
+        // largest accepted geometry: every accessor returns without
+        // overflow in debug and release alike.
+        let audio_start = (DESCRIPTOR_LEN + NEW_HEADER_LEN + 4) as u32;
+        let good = build_new_era(3990, 2000, 0, 64, 4, &[audio_start], b"", &[0; 12], 0, 0);
+        let h = DESCRIPTOR_LEN;
+        let mut f = patched(&good, 24, &le32(u32::MAX));
+        f = patched(&f, 28, &le32(u32::MAX - 1));
+        f = patched(&f, 32, &le32(0));
+        f = patched(&f, h + 4, &le32(MAX_BLOCKS_PER_FRAME));
+        f = patched(&f, h + 8, &le32(MAX_BLOCKS_PER_FRAME));
+        f = patched(&f, h + 16, &le16(32));
+        f = patched(&f, h + 18, &le16(MAX_CHANNELS));
+        f = patched(&f, h + 20, &le32(1));
+        let info = FileInfo::parse(&f).unwrap();
+        assert_eq!(info.audio_data_end(), 80 + 0xFFFF_FFFE_FFFF_FFFF);
+        assert_eq!(info.total_blocks(), u64::from(MAX_BLOCKS_PER_FRAME));
+        assert_eq!(info.block_align(), 4 * 32);
+        assert_eq!(
+            info.pcm_bytes(),
+            Some(u64::from(MAX_BLOCKS_PER_FRAME) * 128)
+        );
+        assert_eq!(
+            info.duration_micros(),
+            Some(u64::from(MAX_BLOCKS_PER_FRAME) * 1_000_000)
+        );
+        assert_eq!(info.frame_byte_range(0).unwrap().0, 80);
+        // The decoder facade bounds every slice against the buffer.
+        let dec = crate::ApeDecoder::new(&f).unwrap();
+        assert!(dec.frame_bytes(0).is_err());
+        assert!(dec.decode_frame_bytes(0).is_err());
+        assert!(dec.decode_all_bytes().is_err());
     }
 
     #[test]

@@ -77,10 +77,17 @@ pub const FRAME_ENTROPY_INIT: EntropyInit = EntropyInit {
 };
 
 /// Upper bound on a single frame's block count accepted by the frame
-/// decoder. Every documented blocks-per-frame value is at most 294912
-/// (`73728 * 4`); the guard leaves generous headroom while keeping a
-/// corrupted header from driving multi-gigabyte allocations.
-pub const MAX_FRAME_BLOCKS: u32 = 1 << 20;
+/// decoder — the header parser's own bound
+/// ([`crate::file_header::MAX_BLOCKS_PER_FRAME`]). The largest value a
+/// documented encoder profile writes is 1179648 (`73728 * 16`, level
+/// 5000 — §1.4).
+pub const MAX_FRAME_BLOCKS: u32 = crate::file_header::MAX_BLOCKS_PER_FRAME;
+
+/// Zero-filled bytes the coder may read past the end of the audio
+/// region before the frame is declared cut short. A complete stream's
+/// final frame reads at most the coder's own lookahead (the 32-bit
+/// register) past its last payload byte.
+const MAX_OVERRUN_BYTES: u32 = 8;
 
 /// Standard reflected CRC-32 (polynomial `0xEDB88320`, init/xorout
 /// `0xFFFF_FFFF`) — the checksum family the frame prologue stores over
@@ -209,9 +216,12 @@ pub fn decode_frame_residuals(
     if blocks > MAX_FRAME_BLOCKS {
         return Err(Error::Malformed("frame block count exceeds the sane bound"));
     }
-    if frame_byte_offset + 4 > audio.len() {
-        return Err(Error::Truncated);
-    }
+    // The first prologue word must lie inside the region.
+    let available = audio
+        .len()
+        .checked_sub(frame_byte_offset)
+        .filter(|&a| a >= 4)
+        .ok_or(Error::Truncated)?;
     let mut input = BitInput::new_le_words(audio, (frame_byte_offset as u64) * 8);
     let prologue = FramePrologue::read(&mut input);
     let flags = prologue.flags.unwrap_or_default();
@@ -239,6 +249,15 @@ pub fn decode_frame_residuals(
     } else {
         1usize
     };
+    // Every coded value narrows the coder interval by more than a
+    // factor of two (the widest model symbol spans under half the
+    // 65536 total — §2.5), so `n * coded_arrays` values need at least
+    // that many payload bits. A header asking for more than the bytes
+    // present can hold is refused before anything is sized by it.
+    let needed_bits = (n as u64) * (coded_arrays as u64);
+    if needed_bits > (available as u64).saturating_add(u64::from(MAX_OVERRUN_BYTES)) * 8 {
+        return Err(Error::Truncated);
+    }
     let mut arrays = vec![Vec::with_capacity(n); coded_arrays];
     if coded_arrays == 2 {
         // Per-sample interleave with independent running states.
@@ -254,6 +273,9 @@ pub fn decode_frame_residuals(
         for _ in 0..n {
             arrays[0].push(dec.decode_residual()?);
         }
+    }
+    if dec.overrun_bytes() > MAX_OVERRUN_BYTES {
+        return Err(Error::Truncated);
     }
     Ok(FrameResiduals {
         prologue,

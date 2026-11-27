@@ -74,31 +74,28 @@ impl<'a> ApeDecoder<'a> {
     /// The raw byte slice of frame `index`, per the seek table.
     pub fn frame_bytes(&self, index: u32) -> Result<&'a [u8]> {
         let (start, end) = self.info.frame_byte_range(index)?;
-        let (start, end) = (start as usize, end as usize);
-        if end > self.data.len() || start > end {
-            return Err(Error::Truncated);
-        }
-        Ok(&self.data[start..end])
+        let start = usize::try_from(start).map_err(|_| Error::Truncated)?;
+        let end = usize::try_from(end).map_err(|_| Error::Truncated)?;
+        self.data.get(start..end).ok_or(Error::Truncated)
     }
 
-    /// The whole audio-data region — the frame bit array's word grid
-    /// is anchored at its start.
+    /// The audio-data region — the frame bit array's word grid is
+    /// anchored at its start. When the buffer ends before the declared
+    /// payload does (a file cut short), the region is the part that is
+    /// present: frames lying wholly inside it still decode, later ones
+    /// report [`Error::Truncated`].
     pub fn audio_region(&self) -> Result<&'a [u8]> {
         let start = self.info.audio_data_offset;
-        let end = self.info.audio_data_end();
-        let end = usize::try_from(end).map_err(|_| Error::Truncated)?;
-        if end > self.data.len() || start > end {
-            return Err(Error::Truncated);
-        }
-        Ok(&self.data[start..end])
+        let end = usize::try_from(self.info.audio_data_end())
+            .unwrap_or(usize::MAX)
+            .min(self.data.len());
+        self.data.get(start..end).ok_or(Error::Truncated)
     }
 
     /// Decode frame `index` through the entropy layer.
     pub fn frame_residuals(&self, index: u32) -> Result<FrameResiduals> {
-        let (start, _) = self.info.frame_byte_range(index)?;
-        let offset = (start as usize)
-            .checked_sub(self.info.audio_data_offset)
-            .ok_or(Error::Malformed("seek entry before the audio region"))?;
+        let offset = usize::try_from(self.info.frame_offset_in_audio(index)?)
+            .map_err(|_| Error::Truncated)?;
         decode_frame_residuals(
             self.audio_region()?,
             offset,
