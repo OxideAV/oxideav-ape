@@ -190,6 +190,7 @@ fn to_core(e: ApeError) -> CoreError {
         ApeError::Unsupported(_) | ApeError::NotImplemented => {
             CoreError::unsupported(e.to_string())
         }
+        ApeError::LimitExceeded(_) => CoreError::resource_exhausted(e.to_string()),
         other => CoreError::invalid(other.to_string()),
     }
 }

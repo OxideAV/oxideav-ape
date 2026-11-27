@@ -1,0 +1,21 @@
+name: Fuzz
+
+# Daily fuzz run for the cargo-fuzz harnesses under fuzz/. The
+# 30-minute total budget is split across the 4 targets (~450 s each):
+# header / tail parsing with every derived accessor, arbitrary bytes
+# through the whole-file decoder + registry demuxer + packet decoder,
+# a valid stream with mutated frame payloads, and the encode -> decode
+# round-trip oracle over arbitrary PCM shapes. Every target is
+# self-contained: no external tools are needed.
+
+on:
+  schedule:
+    - cron: "41 4 * * *"   # daily 04:41 UTC, jittered off the hour
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    uses: OxideAV/.github/.github/workflows/crate-fuzz.yml@master
+    with:
+      time_budget_seconds: 1800
+    secrets: inherit

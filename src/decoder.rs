@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::file_header::FileInfo;
 use crate::frame::{
     FramePrologue, FrameResiduals, decode_frame_residuals, decode_frame_residuals_wide,
+    silent_frame_prologue,
 };
 use crate::pcm::{frame_pcm_at_depth, frame_pcm_wide, interleave_pcm_bytes};
 use crate::pipeline::DeltaSource;
@@ -41,6 +42,21 @@ pub enum FrameDecode {
 pub struct ApeDecoder<'a> {
     data: &'a [u8],
     info: FileInfo,
+    output_limit: u64,
+}
+
+/// Fixed part of the default output limit (see
+/// [`ApeDecoder::with_output_limit`]).
+pub const DEFAULT_OUTPUT_LIMIT_BASE: u64 = 64 << 20;
+
+/// Per-input-byte part of the default output limit.
+pub const DEFAULT_OUTPUT_LIMIT_PER_INPUT_BYTE: u64 = 4096;
+
+/// The default output limit for an input of `input_len` bytes.
+fn default_output_limit(input_len: usize) -> u64 {
+    (input_len as u64)
+        .saturating_mul(DEFAULT_OUTPUT_LIMIT_PER_INPUT_BYTE)
+        .saturating_add(DEFAULT_OUTPUT_LIMIT_BASE)
 }
 
 impl<'a> ApeDecoder<'a> {
@@ -48,7 +64,34 @@ impl<'a> ApeDecoder<'a> {
     /// (the whole file, junk prefix and trailing tag included).
     pub fn new(data: &'a [u8]) -> Result<Self> {
         let info = FileInfo::parse(data)?;
-        Ok(ApeDecoder { data, info })
+        Ok(ApeDecoder {
+            data,
+            info,
+            output_limit: default_output_limit(data.len()),
+        })
+    }
+
+    /// Set the largest amount of decoded PCM, in bytes, a single call
+    /// may produce — one frame for the per-frame methods, the whole
+    /// stream for [`Self::decode_all_bytes`]. A call that would exceed
+    /// it returns [`Error::LimitExceeded`] before allocating.
+    ///
+    /// The format lets a handful of bytes stand for megabytes of
+    /// audio (a frame flagged silent carries no payload), so a header
+    /// alone cannot be trusted to size an allocation. The default
+    /// limit is therefore tied to the input: 64 MiB plus 4096 bytes
+    /// per input byte — far above anything real audio reaches, yet
+    /// finite for a hostile header. A file that really is long
+    /// stretches of digital silence can pass that; raise the limit
+    /// (`u64::MAX` removes it) when the input is trusted.
+    pub fn with_output_limit(mut self, max_bytes: u64) -> Self {
+        self.output_limit = max_bytes;
+        self
+    }
+
+    /// The current output limit in bytes.
+    pub fn output_limit(&self) -> u64 {
+        self.output_limit
     }
 
     /// Rebind an already-parsed [`FileInfo`] to the buffer it was
@@ -61,7 +104,11 @@ impl<'a> ApeDecoder<'a> {
         if data.len() < info.data_len() {
             return Err(Error::Truncated);
         }
-        Ok(ApeDecoder { data, info })
+        Ok(ApeDecoder {
+            data,
+            info,
+            output_limit: default_output_limit(data.len()),
+        })
     }
 
     /// The parsed header/tail view.
@@ -132,6 +179,7 @@ impl<'a> ApeDecoder<'a> {
             self.audio_region()?,
             self.frame_offset(index)?,
             self.info.frame_blocks(index)?,
+            self.output_limit,
         )
     }
 
@@ -178,13 +226,27 @@ impl<'a> ApeDecoder<'a> {
             self.audio_region()?,
             self.frame_offset(index)?,
             self.info.frame_blocks(index)?,
+            self.output_limit,
         )
     }
 
     /// Decode the whole file into one interleaved PCM byte stream,
-    /// every frame CRC-verified.
+    /// every frame CRC-verified. The total is checked against the
+    /// output limit ([`Self::with_output_limit`]) and reserved
+    /// fallibly before the first frame is decoded.
     pub fn decode_all_bytes(&self) -> Result<Vec<u8>> {
+        let total = self
+            .info
+            .pcm_bytes()
+            .filter(|&t| t <= self.output_limit)
+            .ok_or(Error::LimitExceeded(
+                "the stream decodes to more PCM than the output limit",
+            ))?;
+        let total = usize::try_from(total)
+            .map_err(|_| Error::LimitExceeded("decoded PCM does not fit in memory"))?;
         let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|_| Error::LimitExceeded("decoded PCM does not fit in memory"))?;
         for i in 0..self.frame_count() {
             out.extend_from_slice(&self.decode_frame_bytes(i)?);
         }
@@ -227,14 +289,30 @@ impl FrameShape {
         }
     }
 
+    /// Bytes of interleaved PCM a frame of `blocks` blocks decodes
+    /// to, checked against `max_bytes`.
+    fn frame_bytes(&self, blocks: u32, max_bytes: u64) -> Result<usize> {
+        let bytes =
+            u64::from(blocks) * u64::from(self.channels) * u64::from(self.bits_per_sample / 8);
+        if bytes > max_bytes {
+            return Err(Error::LimitExceeded(
+                "a frame decodes to more PCM than the output limit",
+            ));
+        }
+        usize::try_from(bytes).map_err(|_| Error::LimitExceeded("frame does not fit in memory"))
+    }
+
     /// Decode the frame at byte `offset` of `audio` (a slice whose
     /// start lies on the bit array's word grid) into per-channel PCM.
+    /// `max_bytes` bounds the PCM the frame may expand to.
     pub(crate) fn decode(
         &self,
         audio: &[u8],
         offset: usize,
         blocks: u32,
+        max_bytes: u64,
     ) -> Result<(Vec<Vec<i32>>, FramePrologue)> {
+        self.frame_bytes(blocks, max_bytes)?;
         let (pcm, prologue) = if self.bits_per_sample == 32 {
             let out =
                 decode_frame_residuals_wide(audio, offset, self.version, self.channels, blocks)?;
@@ -272,13 +350,34 @@ impl FrameShape {
 
     /// [`Self::decode`] assembled into the stored interleaved byte
     /// order and verified against the frame's stored CRC.
-    pub(crate) fn decode_bytes(&self, audio: &[u8], offset: usize, blocks: u32) -> Result<Vec<u8>> {
-        let (pcm, prologue) = self.decode(audio, offset, blocks)?;
+    pub(crate) fn decode_bytes(
+        &self,
+        audio: &[u8],
+        offset: usize,
+        blocks: u32,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        let len = self.frame_bytes(blocks, max_bytes)?;
+        let mismatch = Error::Malformed("stored frame CRC disagrees with the decoded PCM");
+        // A frame flagged wholly silent is its fill byte repeated: no
+        // sample arrays are built for it.
+        if let Some(prologue) = silent_frame_prologue(audio, offset, self.channels) {
+            let fill = if self.bits_per_sample == 8 { 0x80 } else { 0 };
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| Error::LimitExceeded("frame does not fit in memory"))?;
+            bytes.resize(len, fill);
+            return if prologue.matches_pcm_crc(&bytes) {
+                Ok(bytes)
+            } else {
+                Err(mismatch)
+            };
+        }
+        let (pcm, prologue) = self.decode(audio, offset, blocks, max_bytes)?;
         let bytes = interleave_pcm_bytes(&pcm, self.bits_per_sample)?;
         if !prologue.matches_pcm_crc(&bytes) {
-            return Err(Error::Malformed(
-                "stored frame CRC disagrees with the decoded PCM",
-            ));
+            return Err(mismatch);
         }
         Ok(bytes)
     }

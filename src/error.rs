@@ -82,6 +82,12 @@ pub enum Error {
     /// not decode (the payload names it): a channel layout or sample
     /// depth outside the supported set for the stream's version.
     Unsupported(&'static str),
+    /// Decoding would produce more PCM than the caller's output limit
+    /// allows (see `ApeDecoder::with_output_limit`). The stream may be
+    /// perfectly valid — a few bytes of flagged silence legitimately
+    /// expand to megabytes — so this is a resource decision, not a
+    /// verdict on the input.
+    LimitExceeded(&'static str),
     /// The encoder was handed input it cannot represent in the stream
     /// it is configured to write (an unsupported channel count or bit
     /// depth, a sample outside the bit depth's range, ragged channel
@@ -127,6 +133,9 @@ impl core::fmt::Display for Error {
             ),
             Error::Unsupported(what) => {
                 write!(f, "oxideav-ape: unsupported stream feature — {what}")
+            }
+            Error::LimitExceeded(what) => {
+                write!(f, "oxideav-ape: output limit exceeded — {what}")
             }
             Error::InvalidInput(what) => {
                 write!(f, "oxideav-ape: encoder input rejected — {what}")

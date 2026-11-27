@@ -630,3 +630,55 @@ fn junk_prefix_trailing_bytes_and_cut_files() {
     );
     assert!(dec.decode_frame_bytes(1).is_err());
 }
+
+#[test]
+fn output_limits_bound_what_a_small_file_can_demand() {
+    use oxideav_ape::file_header::MAX_BLOCKS_PER_FRAME;
+    // Forty frames of flagged silence, then the header rewritten to
+    // claim the largest frame size: under 1 KiB asking for 377 MiB.
+    let cfg = EncoderConfig::new(CompressionLevel::Fast, 2, 44100, 16).with_blocks_per_frame(16);
+    let mut file = encode_pcm(cfg, &[vec![0i32; 640], vec![0i32; 640]]).unwrap();
+    assert!(file.len() < 1024);
+    file[52 + 4..52 + 8].copy_from_slice(&MAX_BLOCKS_PER_FRAME.to_le_bytes());
+    file[52 + 8..52 + 12].copy_from_slice(&MAX_BLOCKS_PER_FRAME.to_le_bytes());
+    let dec = ApeDecoder::new(&file).unwrap();
+    assert_eq!(dec.frame_count(), 40);
+    assert_eq!(
+        dec.info().pcm_bytes(),
+        Some(40 * u64::from(MAX_BLOCKS_PER_FRAME) * 4)
+    );
+    // The whole-stream call refuses before allocating anything.
+    assert!(matches!(
+        dec.decode_all_bytes(),
+        Err(Error::LimitExceeded(_))
+    ));
+    // One frame (9 MiB) fits the default limit; its CRC then exposes
+    // the rewritten header.
+    assert!(matches!(
+        dec.decode_frame_bytes(0),
+        Err(Error::Malformed(_))
+    ));
+    // A caller-set limit applies per frame too.
+    let tight = ApeDecoder::new(&file).unwrap().with_output_limit(1 << 20);
+    assert_eq!(tight.output_limit(), 1 << 20);
+    assert!(matches!(
+        tight.decode_frame_bytes(0),
+        Err(Error::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        tight.decode_frame_pcm(0),
+        Err(Error::LimitExceeded(_))
+    ));
+    // A real stream of long silence passes once the limit is lifted
+    // (and is refused, typed, under a limit below its size).
+    let (_, big) = fixture!("big_frame_mono8k_c5000");
+    let dec = ApeDecoder::new(big).unwrap();
+    assert_eq!(dec.decode_all_bytes().unwrap().len(), 1_179_748 * 2);
+    assert!(matches!(
+        ApeDecoder::new(big)
+            .unwrap()
+            .with_output_limit(1 << 20)
+            .decode_all_bytes(),
+        Err(Error::LimitExceeded(_))
+    ));
+}

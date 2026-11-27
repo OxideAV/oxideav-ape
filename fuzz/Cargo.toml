@@ -1,0 +1,68 @@
+[package]
+name = "oxideav-ape-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Four surfaces, all driven from attacker-controlled bytes:
+#
+# * `header_parse` — the per-version header / tail walk (both eras),
+#   the seek-table validation, every `FileInfo` accessor, and the small
+#   record parsers (header prefix, WAV splitter, stream header, frame
+#   packet);
+# * `decode_stream` — arbitrary bytes through the whole-file decoder,
+#   the registry demuxer and the packet decoder, under a small output
+#   limit;
+# * `decode_mutated_frames` — a valid stream built by the crate's own
+#   encoder from the input, with its frame payload (and optionally its
+#   header fields) mutated, so the range decoder and the predictor
+#   chains see deep, plausible-but-wrong data;
+# * `encode_roundtrip` — arbitrary PCM shapes (channels, depth, level,
+#   frame size, chunking) through encode then decode, which must return
+#   the input exactly.
+#
+# There is no cross-decode oracle: the contract is panic / overflow /
+# runaway-allocation freedom, plus exact self round trip.
+[dependencies]
+libfuzzer-sys = "0.4"
+oxideav-core = "0.1"
+
+[dependencies.oxideav-ape]
+path = ".."
+
+# Keep this fuzz package out of the umbrella workspace's `crates/*`
+# glob at resolve time.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "header_parse"
+path = "fuzz_targets/header_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_stream"
+path = "fuzz_targets/decode_stream.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_mutated_frames"
+path = "fuzz_targets/decode_mutated_frames.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "encode_roundtrip"
+path = "fuzz_targets/encode_roundtrip.rs"
+test = false
+doc = false

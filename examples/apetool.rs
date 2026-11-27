@@ -15,7 +15,11 @@ fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, input, output] if cmd == "decode" => {
             let data = std::fs::read(input).map_err(|e| e.to_string())?;
-            let dec = ApeDecoder::new(&data).map_err(|e| e.to_string())?;
+            // A file named on the command line is trusted input: lift
+            // the default input-proportional output limit.
+            let dec = ApeDecoder::new(&data)
+                .map_err(|e| e.to_string())?
+                .with_output_limit(u64::MAX);
             let pcm = dec.decode_all_bytes().map_err(|e| e.to_string())?;
             std::fs::write(output, pcm).map_err(|e| e.to_string())
         }

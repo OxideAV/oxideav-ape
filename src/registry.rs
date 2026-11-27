@@ -37,8 +37,9 @@ use crate::header::CompressionLevel;
 use oxideav_core::registry::CodecInfo;
 use oxideav_core::{
     AudioFrame, CodecCapabilities, CodecId, CodecOptions, CodecOptionsStruct, CodecParameters,
-    Decoder, Encoder, Error as CoreError, Frame, OptionField, OptionKind, OptionValue, Packet,
-    Result as CoreResult, RuntimeContext, SampleFormat, TimeBase, parse_options,
+    Decoder, DecoderLimits, Encoder, Error as CoreError, Frame, OptionField, OptionKind,
+    OptionValue, Packet, Result as CoreResult, RuntimeContext, SampleFormat, TimeBase,
+    parse_options,
 };
 use std::collections::VecDeque;
 
@@ -51,6 +52,7 @@ fn to_core(e: ApeError) -> CoreError {
         ApeError::Unsupported(_) | ApeError::NotImplemented => {
             CoreError::unsupported(e.to_string())
         }
+        ApeError::LimitExceeded(_) => CoreError::resource_exhausted(e.to_string()),
         other => CoreError::invalid(other.to_string()),
     }
 }
@@ -97,6 +99,9 @@ pub struct FrameworkDecoder {
     blocks_emitted: u64,
     flushed: bool,
     output: Option<CodecParameters>,
+    /// Largest PCM size one frame may decode to
+    /// (`DecoderLimits::max_alloc_bytes_per_frame`).
+    max_frame_bytes: u64,
 }
 
 impl FrameworkDecoder {
@@ -112,7 +117,18 @@ impl FrameworkDecoder {
             blocks_emitted: 0,
             flushed: false,
             output: None,
+            max_frame_bytes: DecoderLimits::default().max_alloc_bytes_per_frame,
         }
+    }
+
+    /// Apply the caller's resource limits: one frame's decoded PCM is
+    /// held to `max_alloc_bytes_per_frame`. (The per-packet duration
+    /// limit is not applied: a frame's length is fixed by the file —
+    /// 147 s at 8 kHz for the largest documented frame — and the byte
+    /// limit already bounds what it can cost.)
+    pub fn with_limits(mut self, limits: DecoderLimits) -> Self {
+        self.max_frame_bytes = limits.max_alloc_bytes_per_frame;
+        self
     }
 
     /// Decoder for a demuxed stream: frame packets described by
@@ -175,7 +191,12 @@ impl Decoder for FrameworkDecoder {
                     bits_per_sample: header.bits_per_sample,
                 };
                 let bytes = shape
-                    .decode_bytes(frame.words, usize::from(frame.offset), frame.blocks)
+                    .decode_bytes(
+                        frame.words,
+                        usize::from(frame.offset),
+                        frame.blocks,
+                        self.max_frame_bytes,
+                    )
                     .map_err(to_core)?;
                 Ok(Frame::Audio(AudioFrame {
                     samples: frame.blocks,
@@ -229,7 +250,7 @@ impl Decoder for FrameworkDecoder {
                     .map_err(|_| to_core(ApeError::Truncated))?;
                 let samples = info.frame_blocks(index).map_err(to_core)?;
                 let bytes = FrameShape::of(info)
-                    .decode_bytes(audio, offset, samples)
+                    .decode_bytes(audio, offset, samples, self.max_frame_bytes)
                     .map_err(to_core)?;
                 let pts = i64::try_from(self.blocks_emitted).ok();
                 *next_frame += 1;
@@ -280,10 +301,11 @@ impl Decoder for FrameworkDecoder {
 /// by this crate's demuxer) select the frame-packet contract; anything
 /// else gets the whole-file contract.
 pub fn make_decoder(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
-    match StreamHeader::parse(&params.extradata).map_err(to_core)? {
-        Some(header) => Ok(Box::new(FrameworkDecoder::for_frames(header))),
-        None => Ok(Box::new(FrameworkDecoder::new())),
-    }
+    let dec = match StreamHeader::parse(&params.extradata).map_err(to_core)? {
+        Some(header) => FrameworkDecoder::for_frames(header),
+        None => FrameworkDecoder::new(),
+    };
+    Ok(Box::new(dec.with_limits(params.limits)))
 }
 
 /// The inverse of [`sample_format_for`]: the bit depth a framework

@@ -9,7 +9,69 @@ format is loosely based on [Keep a Changelog] and the crate adheres to
 
 ## [Unreleased]
 
+### Security
+
+- `FileInfo::parse` validates every header-declared quantity and
+  returns a typed error instead of handing out a description no stream
+  can have: a frame-data length that overflows the file offset space
+  (the reported `audio_data_end()` overflow — a debug-build panic and a
+  release-build wrap), a zero sample rate, a channel count outside
+  1..=32, a bit depth outside {8, 16, 24, 32}, a blocks-per-frame value
+  of zero or above the accepted bound, a final frame longer than a full
+  one, and a seek table that is short, not strictly increasing, not
+  anchored at the frame data or pointing outside the declared payload.
+  Seek-table and WAV-header blocks are bounds-checked against the
+  buffer before anything is sized by them.
+- Every `FileInfo` accessor is total and behaves identically in debug
+  and release builds.
+- The frame decoder refuses a block count the bytes present cannot hold
+  (every coded value costs more than one bit of payload), stops on a
+  payload cut short, and no longer builds sample arrays for frames
+  flagged silent.
+- Output limits: `ApeDecoder` holds the PCM one call may produce to a
+  limit tied to the input length by default (64 MiB + 4096 bytes per
+  input byte; `with_output_limit` changes it), because a few bytes of
+  flagged silence legitimately stand for megabytes of audio. The
+  registry decoder honours `DecoderLimits::max_alloc_bytes_per_frame`.
+  Exceeding either is the new `Error::LimitExceeded` /
+  `ResourceExhausted`, raised before allocating.
+- Checked arithmetic in the range coder (shift widths), the bit input
+  (word addressing), the encoder (bit-depth range, 32-bit seek-table
+  offsets, WAV chunk walking) and the synthesised WAV header.
+- A `fuzz/` crate with four targets (header parse, arbitrary-bytes
+  decode through every entry point, valid stream with mutated frames,
+  encode → decode round trip) and a daily fuzz workflow.
+
 ### Added
+
+- **Streams of 3 to 32 channels**, decode and encode. One coded array
+  per channel through its own mono-form predictor chain; at 16 and 24
+  bits the pairs (0,1) (2,3) of a 4-channel stream, (0,1) (4,5) of a
+  6-channel stream and (0,1) (4,5) (6,7) of an 8-to-32-channel stream
+  carry the average / difference transform. Seven channels at 16 / 24
+  bits are refused (the vendor tool does not decode its own output for
+  that shape). Established black-box; not in the staged reference.
+- **32-bit sample streams**, decode and encode (`S32` through the
+  registry). Established black-box; not in the staged reference.
+- Level-5000 frames of 1179648 blocks decode (the previous 2²⁰ guard
+  refused them).
+- A buffer that ends before the declared frame data still decodes the
+  frames it holds; a file with a junk prefix decodes whether its seek
+  table counts from the buffer start or from the magic.
+- Registry container `ape`: a seekable demuxer handing out one packet
+  per APE frame (`pts` = first block, every packet a key frame,
+  sample-exact seeking by dropping `target - landed` blocks), a muxer
+  for the encoder's whole-file packet, and a content probe.
+  `StreamHeader` / `FramePacket` describe the demuxer-to-decoder
+  carriage; `FrameworkDecoder::for_frames` / `with_limits`.
+- The registry decoder reports `output_params`; the registry encoder
+  accepts its options under `ape.*` and ignores keys under another
+  container's namespace.
+- `FileInfo::duration_micros`, `pcm_bytes`, `frame_first_block`,
+  `locate_block`, `frame_offset_in_audio`; `MAX_CHANNELS`,
+  `MAX_BLOCKS_PER_FRAME`; `Error::Unsupported`, `Error::LimitExceeded`.
+- `examples/apetool` (decode / encode / info over the standalone API)
+  and `benches/throughput` (× real time per level).
 
 - `with_<field>` builder setters on `EncoderConfig`, `HeaderPrefix`
   and `ApeEncoderOptions`, so callers build them from `new()` /
@@ -17,6 +79,11 @@ format is loosely based on [Keep a Changelog] and the crate adheres to
 
 ### Changed
 
+- A header the parser used to accept and fail on later (seek entries
+  outside the payload, absurd sound parameters) is now refused by
+  `FileInfo::parse` / `ApeDecoder::new` itself.
+- `ApeDecoder::decode_all_bytes` checks the stream's decoded size
+  against the output limit and reserves it fallibly up front.
 - `#[non_exhaustive]` on the records `EncoderConfig`, `EncodedFrame`,
   `WavSplit`, `ApeDescriptor`, `FileInfo`, `HeaderPrefix`,
   `ApeEncoderOptions` and on the enums `Error` and `FrameDecode`.

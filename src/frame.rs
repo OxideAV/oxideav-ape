@@ -89,17 +89,55 @@ pub const MAX_FRAME_BLOCKS: u32 = crate::file_header::MAX_BLOCKS_PER_FRAME;
 /// register) past its last payload byte.
 const MAX_OVERRUN_BYTES: u32 = 8;
 
+/// Lookup tables for the reflected CRC-32 (polynomial `0xEDB88320`),
+/// eight bytes per step: `CRC_TABLES[k][b]` is the CRC contribution of
+/// byte `b` followed by `k` zero bytes. Built at compile time from the
+/// polynomial alone.
+static CRC_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut b = 0;
+    while b < 256 {
+        let mut crc = b as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            bit += 1;
+        }
+        tables[0][b] = crc;
+        b += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut b = 0;
+        while b < 256 {
+            let prev = tables[k - 1][b];
+            tables[k][b] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            b += 1;
+        }
+        k += 1;
+    }
+    tables
+};
+
 /// Standard reflected CRC-32 (polynomial `0xEDB88320`, init/xorout
 /// `0xFFFF_FFFF`) — the checksum family the frame prologue stores over
 /// the frame's decoded PCM bytes.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    let (chunks, tail) = data.as_chunks::<8>();
+    for c in chunks {
+        let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        crc = CRC_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[4][(lo >> 24) as usize]
+            ^ CRC_TABLES[3][usize::from(c[4])]
+            ^ CRC_TABLES[2][usize::from(c[5])]
+            ^ CRC_TABLES[1][usize::from(c[6])]
+            ^ CRC_TABLES[0][usize::from(c[7])];
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
 }
@@ -315,6 +353,27 @@ fn decode_arrays<'a, T>(
     Ok((arrays, dec.bit_pos()))
 }
 
+/// The prologue of the frame at `frame_byte_offset` when its flags
+/// mark every channel silent (mono, or both channels of a stereo
+/// pair) — the frames that carry no entropy payload; `None` otherwise
+/// (including when the frame does not lie inside `audio`).
+pub(crate) fn silent_frame_prologue(
+    audio: &[u8],
+    frame_byte_offset: usize,
+    channels: u16,
+) -> Option<FramePrologue> {
+    if audio.len().checked_sub(frame_byte_offset)? < 4 || !(1..=2).contains(&channels) {
+        return None;
+    }
+    let mut input = BitInput::new_le_words(audio, (frame_byte_offset as u64) * 8);
+    let prologue = FramePrologue::read(&mut input);
+    prologue
+        .flags
+        .unwrap_or_default()
+        .all_silent(channels)
+        .then_some(prologue)
+}
+
 /// Decode one frame into its residual arrays.
 ///
 /// `audio` is the **whole audio-data region** (the file from
@@ -380,6 +439,35 @@ pub(crate) fn decode_frame_residuals_wide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc32_table_form_matches_the_bitwise_definition() {
+        fn bitwise(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            !crc
+        }
+        let mut state = 0x1357_9BDFu32;
+        let data: Vec<u8> = (0..1000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        // Every length across several 8-byte steps, and every start
+        // alignment.
+        for len in 0..100 {
+            assert_eq!(crc32(&data[..len]), bitwise(&data[..len]), "len {len}");
+        }
+        for start in 0..9 {
+            assert_eq!(crc32(&data[start..]), bitwise(&data[start..]));
+        }
+    }
 
     #[test]
     fn crc32_matches_the_standard_vectors() {

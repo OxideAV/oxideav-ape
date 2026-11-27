@@ -70,12 +70,12 @@ pub const SYNTHESISED_WAV_HEADER_LEN: u32 = 44;
 /// (decode support is narrower still — see [`crate::decoder`]).
 pub const MAX_CHANNELS: u16 = 32;
 
-/// Largest blocks-per-frame value the header parser accepts: 64 × the
-/// 73728-block base frame, four times the largest value any documented
+/// Largest blocks-per-frame value the header parser accepts: 32 × the
+/// 73728-block base frame, twice the largest value any documented
 /// encoder profile writes (§1.4: 1179648 at level 5000). The bound
 /// keeps one frame's sample storage proportionate whatever the header
 /// claims.
-pub const MAX_BLOCKS_PER_FRAME: u32 = 73728 * 64;
+pub const MAX_BLOCKS_PER_FRAME: u32 = 73728 * 32;
 
 /// §1.6 format-flags bitmask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

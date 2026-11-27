@@ -2,4 +2,10 @@
 
 # Rust build lockfile — this crate is a library, so we do
 # not commit Cargo.lock. See https://doc.rust-lang.org/cargo/faq.html#why-do-binaries-have-cargolock-in-version-control-but-not-libraries
-Cargo.lock
+/Cargo.lock
+
+# cargo-fuzz working directories (fuzz/Cargo.lock is tracked).
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
