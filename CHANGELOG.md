@@ -9,6 +9,21 @@ format is loosely based on [Keep a Changelog] and the crate adheres to
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/OxideAV/oxideav-ape/compare/v0.0.5...v0.0.6) - 2026-11-27
+
+### Other
+
+- bound the header read and the bytes one frame may claim
+- layout corpus count is 123 of 125
+- measured interoperability, limits and throughput; crate docs
+- Decode 1.8-2.2x, encode 1.6-2.2x faster; output unchanged
+- Output limits tied to the input, fuzz targets, daily fuzz workflow
+- Registry container: seekable frame-packet demuxer, muxer, probe
+- Multichannel (3-32 ch) and 32-bit streams, both directions (observed behaviour)
+- Checked arithmetic on the coder, encoder and container-writer paths
+- Validate every header-declared quantity at parse; total accessors
+- API hygiene: non_exhaustive records + enums, builders, hidden internals
+
 ### Security
 
 - `FileInfo::parse` validates every header-declared quantity and
