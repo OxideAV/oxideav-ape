@@ -152,7 +152,9 @@ impl EncoderConfig {
             return Err(Error::InvalidInput("bits per sample outside {8, 16, 24}"));
         }
         if self.blocks_per_frame == 0 || self.blocks_per_frame > crate::frame::MAX_FRAME_BLOCKS {
-            return Err(Error::InvalidInput("blocks per frame outside 1..=2^20"));
+            return Err(Error::InvalidInput(
+                "blocks per frame outside the accepted range",
+            ));
         }
         if self.sample_rate == 0 {
             return Err(Error::InvalidInput("sample rate must be non-zero"));
@@ -165,10 +167,23 @@ impl EncoderConfig {
         usize::from(self.channels) * usize::from(self.bits_per_sample / 8)
     }
 
-    /// Inclusive sample range the bit depth can store.
+    /// Inclusive sample range the bit depth can store (`(0, 0)` for a
+    /// zero depth; depths past 32 bits clamp to the `i32` range).
     pub fn sample_range(&self) -> (i32, i32) {
-        let half = 1i32 << (self.bits_per_sample - 1);
-        (-half, half - 1)
+        sample_range_for(self.bits_per_sample)
+    }
+}
+
+/// Inclusive signed range of a `bits`-bit sample, total over every
+/// `u16` (see [`EncoderConfig::sample_range`]).
+fn sample_range_for(bits: u16) -> (i32, i32) {
+    match bits {
+        0 => (0, 0),
+        1..=31 => {
+            let half = 1i32 << (bits - 1);
+            (-half, half - 1)
+        }
+        _ => (i32::MIN, i32::MAX),
     }
 }
 
@@ -259,12 +274,14 @@ pub fn encode_frame(
     if pcm.iter().any(|c| c.len() != blocks) {
         return Err(Error::InvalidInput("PCM channels disagree on length"));
     }
-    let half = 1i64 << (bits_per_sample - 1);
-    if pcm
-        .iter()
-        .flatten()
-        .any(|&v| i64::from(v) < -half || i64::from(v) >= half)
-    {
+    if !matches!(bits_per_sample, 8 | 16 | 24) {
+        return Err(Error::InvalidInput("bits per sample outside {8, 16, 24}"));
+    }
+    if u32::try_from(blocks).is_err() {
+        return Err(Error::InvalidInput("frame holds more than 2^32 blocks"));
+    }
+    let (lo, hi) = sample_range_for(bits_per_sample);
+    if pcm.iter().flatten().any(|&v| v < lo || v > hi) {
         return Err(Error::InvalidInput("sample outside the bit depth's range"));
     }
     let pcm_bytes = interleave_pcm_bytes(pcm, bits_per_sample)?;
@@ -400,7 +417,11 @@ impl ApeEncoder {
 
     fn emit_frame(&mut self, pcm: &[Vec<i32>]) -> Result<()> {
         let f = encode_frame(pcm, self.cfg.compression_level, self.cfg.bits_per_sample)?;
-        self.frame_offsets.push(self.logical.len() as u32);
+        // The seek table stores 32-bit file offsets (§1.1): a frame
+        // starting past that cannot be addressed.
+        let offset = u32::try_from(self.logical.len())
+            .map_err(|_| Error::InvalidInput("compressed stream exceeds 4 GiB"))?;
+        self.frame_offsets.push(offset);
         self.logical.extend_from_slice(&f.bytes);
         self.last_frame_blocks = f.blocks;
         Ok(())
@@ -415,8 +436,14 @@ impl ApeEncoder {
             let frame: Vec<Vec<i32>> = self.pending.iter_mut().map(core::mem::take).collect();
             self.emit_frame(&frame)?;
         }
-        let total_frames = self.frame_offsets.len() as u32;
-        let data_len = self.total_blocks * self.cfg.block_align() as u64;
+        let total_frames = u32::try_from(self.frame_offsets.len())
+            .map_err(|_| Error::InvalidInput("more than 2^32 frames"))?;
+        if u32::try_from(self.cfg.terminating_data.len()).is_err() {
+            return Err(Error::InvalidInput("terminating data exceeds 4 GiB"));
+        }
+        let data_len = self
+            .total_blocks
+            .saturating_mul(self.cfg.block_align() as u64);
         let wav_header = match self.cfg.wav_header.take() {
             Some(h) => h,
             None => canonical_wav_header(
@@ -426,17 +453,24 @@ impl ApeEncoder {
                 u32::try_from(data_len).unwrap_or(u32::MAX),
             ),
         };
-        let audio_start = crate::file_header::DESCRIPTOR_LEN
-            + crate::file_header::NEW_HEADER_LEN
-            + self.frame_offsets.len() * 4
-            + wav_header.len();
-        let audio_start = u32::try_from(audio_start)
-            .map_err(|_| Error::InvalidInput("header region exceeds 32 bits"))?;
-        let seek_table: Vec<u32> = self
+        let too_big = Error::InvalidInput("file exceeds the 4 GiB seek-table range");
+        let audio_start = self
+            .frame_offsets
+            .len()
+            .checked_mul(4)
+            .and_then(|seek| seek.checked_add(wav_header.len()))
+            .and_then(|n| {
+                n.checked_add(
+                    crate::file_header::DESCRIPTOR_LEN + crate::file_header::NEW_HEADER_LEN,
+                )
+            })
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(too_big.clone())?;
+        let seek_table = self
             .frame_offsets
             .iter()
-            .map(|&o| audio_start.wrapping_add(o))
-            .collect();
+            .map(|&o| audio_start.checked_add(o).ok_or(too_big.clone()))
+            .collect::<Result<Vec<u32>>>()?;
         let layout = FileLayout {
             descriptor_padding: [0; 2],
             compression_level: self.cfg.compression_level,
@@ -491,7 +525,8 @@ impl<'a> WavSplit<'a> {
     /// `fmt ` chunk before the `data` chunk; integer PCM only).
     pub fn parse(wav: &'a [u8]) -> Result<Self> {
         let rd = |pos: usize, n: usize| -> Result<&'a [u8]> {
-            wav.get(pos..pos + n)
+            pos.checked_add(n)
+                .and_then(|end| wav.get(pos..end))
                 .ok_or(Error::InvalidInput("WAV truncated"))
         };
         let u16_at = |pos: usize| -> Result<u16> {
@@ -511,6 +546,7 @@ impl<'a> WavSplit<'a> {
             let id = rd(pos, 4)?;
             let len = u32_at(pos + 4)? as usize;
             let body = pos + 8;
+            let overflow = Error::InvalidInput("WAV chunk length overflow");
             if id == b"fmt " {
                 if len < 16 {
                     return Err(Error::InvalidInput("fmt chunk shorter than 16 bytes"));
@@ -544,9 +580,10 @@ impl<'a> WavSplit<'a> {
                 });
             }
             // Chunks are word-aligned (odd lengths carry a pad byte).
-            pos = body
-                .checked_add(len + (len & 1))
-                .ok_or(Error::InvalidInput("WAV chunk length overflow"))?;
+            pos = len
+                .checked_add(len & 1)
+                .and_then(|padded| body.checked_add(padded))
+                .ok_or(overflow)?;
             if pos >= wav.len() {
                 return Err(Error::InvalidInput("WAV has no data chunk"));
             }

@@ -172,8 +172,8 @@ pub fn canonical_wav_header(
     bits_per_sample: u16,
     data_len: u32,
 ) -> Vec<u8> {
-    let block_align = channels * bits_per_sample.div_ceil(8);
-    let byte_rate = sample_rate * u32::from(block_align);
+    let block_align = channels.wrapping_mul(bits_per_sample.div_ceil(8));
+    let byte_rate = sample_rate.wrapping_mul(u32::from(block_align));
     let mut h = Vec::with_capacity(44);
     h.extend_from_slice(b"RIFF");
     h.extend_from_slice(&data_len.wrapping_add(36).to_le_bytes());

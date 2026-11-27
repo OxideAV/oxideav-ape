@@ -131,13 +131,14 @@ impl<'a> BitInput<'a> {
     /// The 32-bit word at word index `index`, zero-padded past the end
     /// of the buffer, assembled per the constructor's byte order.
     fn word(&self, index: u64) -> u32 {
-        let base = index.saturating_mul(4);
         let mut bytes = [0u8; 4];
-        for (k, slot) in bytes.iter_mut().enumerate() {
-            *slot = usize::try_from(base + k as u64)
-                .ok()
-                .and_then(|i| self.data.get(i).copied())
-                .unwrap_or(0);
+        if let Some(base) = index.checked_mul(4).and_then(|b| usize::try_from(b).ok()) {
+            for (k, slot) in bytes.iter_mut().enumerate() {
+                *slot = base
+                    .checked_add(k)
+                    .and_then(|i| self.data.get(i).copied())
+                    .unwrap_or(0);
+            }
         }
         if self.le_words {
             u32::from_le_bytes(bytes)
@@ -157,7 +158,7 @@ impl<'a> BitInput<'a> {
         if (i / 8) >= self.data.len() as u64 {
             self.overrun = self.overrun.saturating_add(1);
         }
-        self.bit_pos = i + 8;
+        self.bit_pos = i.saturating_add(8);
         byte
     }
 
@@ -232,6 +233,9 @@ impl<'a> RangeDecoder<'a> {
     /// The caller looks the value up against the cumulative-frequency
     /// table and then narrows via [`RangeDecoder::consume`].
     pub fn decode_culfreq(&mut self, shift: u32) -> Result<u32> {
+        if shift >= CODE_BITS {
+            return Err(Error::CorruptStream("shift wider than the coder register"));
+        }
         self.normalize();
         self.range >>= shift;
         if self.range == 0 {
@@ -251,6 +255,9 @@ impl<'a> RangeDecoder<'a> {
     /// §2.4 *decode-and-consume* over a power-of-two radix: renormalise,
     /// `range >>= shift`, read and consume a `shift`-bit value.
     pub fn decode_bits(&mut self, shift: u32) -> Result<u32> {
+        if shift >= CODE_BITS {
+            return Err(Error::CorruptStream("shift wider than the coder register"));
+        }
         self.normalize();
         self.range >>= shift;
         if self.range == 0 {
@@ -352,8 +359,8 @@ impl RangeEncoder {
     /// `[0, 1 << shift)`.
     pub fn encode_bits(&mut self, v: u32, shift: u32) {
         self.normalize();
-        self.range >>= shift;
-        debug_assert!(u64::from(v) < (1u64 << shift) || shift == 0);
+        self.range = self.range.checked_shr(shift).unwrap_or(0);
+        debug_assert!(shift < CODE_BITS && u64::from(v) < (1u64 << shift));
         self.add_low(v.wrapping_mul(self.range));
     }
 
@@ -362,7 +369,7 @@ impl RangeEncoder {
     pub fn encode_base(&mut self, v: u32, divisor: u32) {
         debug_assert!(divisor > 0 && v < divisor);
         self.normalize();
-        self.range /= divisor;
+        self.range /= divisor.max(1);
         self.add_low(v.wrapping_mul(self.range));
     }
 
@@ -372,7 +379,7 @@ impl RangeEncoder {
     /// model whose total is `1 << shift`.
     pub fn encode_interval(&mut self, cumfreq: u32, width: u32, shift: u32) {
         self.normalize();
-        self.range >>= shift;
+        self.range = self.range.checked_shr(shift).unwrap_or(0);
         self.add_low(cumfreq.wrapping_mul(self.range));
         self.range = self.range.wrapping_mul(width);
     }
