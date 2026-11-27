@@ -79,6 +79,14 @@ format is loosely based on [Keep a Changelog] and the crate adheres to
 
 ### Changed
 
+- Faster, output unchanged (`benches/throughput`, 44.1 kHz stereo,
+  × real time, 16-bit): decode 275 → 479 (level 1000), 198 → 351
+  (2000), 164 → 348 (3000), 113 → 239 (4000), 63 → 108 (5000); encode
+  327 → 514, 222 → 361, 172 → 341, 111 → 233, 60 → 106. The adaptive
+  filter's dot product and weight update vectorise, the overflow-symbol
+  lookup is a short linear scan, a byte-aligned bit-array read is one
+  load, the frame CRC is table-driven, and the offset predictor keeps
+  only the history it reads.
 - A header the parser used to accept and fail on later (seek entries
   outside the payload, absurd sound parameters) is now refused by
   `FileInfo::parse` / `ApeDecoder::new` itself.

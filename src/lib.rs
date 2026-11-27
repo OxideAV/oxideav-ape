@@ -1,29 +1,29 @@
 //! # oxideav-ape
 //!
-//! **Status: complete clean-room codec — decoder and encoder.** Every
-//! decode stage between the range-coded bitstream and PCM is pinned
-//! by the staged docs and implemented: range decoder (both version
-//! paths), per-version header/tail extraction (both eras), the vendor
-//! frame layer, the §6 adaptive predictor chain ([`nn_filter`] +
-//! [`predict`]), channel decorrelation, and 8/16/24-bit sample
-//! reassembly ([`pcm`]). All seven vendor-encoded fixtures decode
-//! **byte-for-byte identically** to the staged reference PCM with
-//! every stored per-frame CRC agreeing; the branches no vendor
-//! fixture reaches are regression-locked by synthetic whole-file
-//! round-trips. The [`encoder`] + [`writer`] + [`md5`] modules run
-//! the same pipeline in reverse into complete 3990-era files (frame
-//! flags, predictor/entropy inverse, container, seek table,
-//! `cFileMD5`) at all five levels and all three bit depths, validated
-//! black-box against the reference binary in both directions. The
-//! `registry` feature wires the crate into the `oxideav-core`
-//! framework (codec id `ape`, `'MAC '` payload-magic claim,
-//! whole-file packet contract, decoder + encoder factories).
+//! Clean-room **Monkey's Audio** (`.ape`) decoder and encoder: the
+//! lossless codec by Matthew T. Ashland distributed at
+//! <http://www.monkeysaudio.com/>, pairing channel decorrelation, a
+//! cascade of adaptive predictors and a range-coded residual into an
+//! exact integer-PCM round trip.
 //!
-//! Pure-Rust scaffold for **Monkey's Audio** (`.ape`), the lossless
-//! audio codec authored by Matthew T. Ashland and distributed as the
-//! reference binary at <http://www.monkeysaudio.com/>. The codec
-//! pairs channel decorrelation, a cascade of IIR predictors, and a
-//! range-coded residual into a lossless integer-PCM round-trip.
+//! * **Decode** ([`ApeDecoder`]): 3.99 files of 1 to 32 channels at 8,
+//!   16, 24 and 32 bits and every compression level, each frame checked
+//!   against its stored CRC. 3.93 – 3.98 files run the staged
+//!   description of the older paths, which no genuine old stream has
+//!   confirmed; older files parse but do not decode.
+//! * **Encode** ([`ApeEncoder`], [`encode_pcm`], [`encode_wav`]):
+//!   complete 3.99 files in the same shapes.
+//! * **Hostile input**: [`FileInfo::parse`] validates every
+//!   header-declared quantity, every accessor is total, and decoding is
+//!   held to an output limit tied to the input length
+//!   ([`ApeDecoder::with_output_limit`]).
+//! * **Registry** (`registry` feature, on by default): codec `ape`
+//!   plus a container with a seekable one-packet-per-frame demuxer
+//!   (`registry`, `container`).
+//!
+//! The crate's README records what was measured against the vendor
+//! tool and what is not supported. The rest of this page describes how
+//! the layers were built up.
 //!
 //! Phase 1 ships **only** the 8-byte file-header prefix the staged
 //! docs at `docs/audio/ape/wiki/Monkeys_Audio.wiki` pin:
@@ -123,13 +123,18 @@
 //! the §6.1/§6.9 frame walk, decorrelation orientation, and sample
 //! reassembly ([`pcm`]), the PCM-emitting decoder facade
 //! ([`decoder::ApeDecoder::decode_all_bytes`]), and the framework
-//! registration ([`registry`]).
+//! registration (`registry`).
 //!
-//! Still out of scope (staged GAP list): files below version 3.93
-//! (rejected by the staged-era decoder; residual arrays are returned
-//! instead), black-box confirmation of the pre-3990 branches against
-//! genuine archived streams (synthetic round-trips lock them
-//! self-consistently), and ≥ 3-channel reassembly.
+//! Later work added, from the vendor tool's observable behaviour
+//! (the staged reference does not describe them): streams of three to
+//! thirty-two channels ([`pcm`]) and 32-bit samples (the wide paths of
+//! [`entropy`], [`nn_filter`] and [`predict`]).
+//!
+//! Out of scope: decoding files below version 3.93 (§6.2 — residual
+//! arrays are returned instead), any confirmation of the pre-3.99
+//! branches against genuine archived streams (synthetic round trips
+//! lock them self-consistently only), seven-channel 16 / 24-bit
+//! streams, and tag blocks.
 //!
 //! ## Allowed reference material (clean-room wall)
 //!
@@ -139,10 +144,11 @@
 //! `docs/audio/ape/wiki/Monkeys_Audio.wiki`, and the clean-room
 //! extractor tables under `docs/audio/ape-cleanroom/tables/`. No
 //! external implementation source of any kind, and no online lookups,
-//! were used. The reference **binary** (console encoder v13.18) was
-//! used strictly black-box — invoked as an opaque tool over engineered
-//! PCM inputs to pin the frame-layout facts the format reference marks
-//! as GAPs and to produce the committed test fixtures.
+//! were used. The vendor console **binary** and a second black-box
+//! decoder were invoked strictly as opaque tools over engineered PCM
+//! inputs — to pin the frame-layout facts the format reference marks
+//! as measured, to establish the multichannel and 32-bit layouts, and
+//! to produce the committed test fixtures.
 //!
 //! ## Quick example
 //!
@@ -161,11 +167,11 @@
 //!
 //! | Feature    | Default | Effect                                                                 |
 //! |------------|:-------:|------------------------------------------------------------------------|
-//! | `registry` | yes     | Pulls in `oxideav-core` and declares the codec to the framework registry (decoder + encoder factories, payload magic). |
+//! | `registry` | yes     | Pulls in `oxideav-core` and registers the codec (decoder + encoder, payload magic) and the container (demuxer, muxer, probe). |
 //!
-//! `default-features = false` gives a standalone build that exposes
-//! only the file-header parser API surface and the crate-local
-//! [`Error`] enum, with no framework dependency tree.
+//! `default-features = false` gives a standalone build — the whole
+//! decoder and encoder with no framework dependency; only the registry
+//! adapters and the container module are left out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

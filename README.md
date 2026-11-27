@@ -2,33 +2,17 @@
 
 [![CI](https://github.com/OxideAV/oxideav-ape/actions/workflows/ci.yml/badge.svg)](https://github.com/OxideAV/oxideav-ape/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/oxideav-ape.svg)](https://crates.io/crates/oxideav-ape) [![docs.rs](https://docs.rs/oxideav-ape/badge.svg)](https://docs.rs/oxideav-ape) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Pure-Rust, clean-room scaffold for **Monkey's Audio** (`.ape`), the
-lossless audio codec by Matthew T. Ashland distributed as the
-reference binary at <http://www.monkeysaudio.com/>. Monkey's Audio
-pairs channel decorrelation, a cascade of IIR predictors, and a
-range-coded residual into a lossless integer-PCM round-trip.
+Pure-Rust, clean-room implementation of **Monkey's Audio** (`.ape`),
+the lossless audio codec by Matthew T. Ashland distributed at
+<http://www.monkeysaudio.com/>: channel decorrelation, a cascade of
+adaptive predictors and a range-coded residual, round-tripping integer
+PCM exactly.
 
-**The crate is a complete codec — decoder and encoder — for the
-3990-era format.** With the format reference's §6 staging (predictor cascade,
-`delta[]` maintenance, per-frame entropy state) every stage between
-the range-coded bitstream and PCM is pinned and implemented: the
-complete range decoder (both version paths), the full per-version
-header/tail extraction (both file eras), the vendor frame layer, the
-adaptive predictor chain, channel decorrelation, and 8/16/24-bit
-sample reassembly. All seven vendor-encoded fixtures decode
-**byte-for-byte identically** to the staged reference PCM, with every
-frame's stored CRC agreeing; the branches no vendor fixture can reach
-(pre-3990 entropy, the era-B `delta[]` rule, the 3930-era predictor
-form, deep cascades, 8/24-bit) are regression-locked by synthetic
-whole-file round-trips.
-
-**The encoder** writes complete 3990-era files — frame flags, the
-full predictor/entropy inverse, container, seek table, `cFileMD5` —
-at all five compression levels and all three bit depths, validated
-black-box against the reference binary in both directions (see
-"Encoder" below). The crate registers with the `oxideav-core`
-framework (codec id `ape`, `'MAC '` payload-magic claim, decoder
-**and** encoder factories).
+Decoder and encoder for the 3.99 file format (the one current tools
+write), mono to 32 channels, 8 / 16 / 24 / 32-bit, all five compression
+levels, with a seekable container demuxer for the `oxideav-core`
+registry. The decoder also reads 3.93 – 3.98 files as far as the staged
+reference describes them (see "Not supported" for what that is worth).
 
 ```rust,no_run
 use oxideav_ape::{ApeDecoder, encode_wav, CompressionLevel};
@@ -44,6 +28,162 @@ let wav = std::fs::read("music.wav").unwrap();
 let ape = encode_wav(&wav, CompressionLevel::High).unwrap();
 std::fs::write("music.ape", ape).unwrap();
 ```
+
+## Measured interoperability
+
+Measured on 2026-11-28 against the vendor console tool (`mac` 13.22)
+and `ffmpeg` 9.0.1, both run strictly as black boxes; the scripts drive
+`examples/apetool` (this crate) and compare bytes.
+
+**The matrix.** 225 WAV sources × 5 compression levels = 1125 cases:
+
+- every bit depth (8 / 16 / 24 / 32) × mono / stereo × six signals
+  (digital silence, full-scale noise, DC at the rails, a sine sweep, a
+  music-like harmonic mix, a speech-like gated resonator), plus
+  identical-channel, one-channel-silent and single-spike inputs;
+- sample rates 8, 11.025, 16, 22.05, 32, 48, 88.2, 96, 176.4 and
+  192 kHz;
+- lengths 0, 1, 2, 3 … 4097 blocks, the frame boundaries of every level
+  (73727 / 73728 / 73729, 294911 … 294913, 1179647 … 1179649) and
+  multi-frame files with a short final frame;
+- 3 to 9, 12, 16, 24, 32 and 33 channels at 8 / 16 / 24 / 32 bits;
+- WAVs with an extensible `fmt` chunk and with trailing chunks.
+
+A further 124 single-level streams (1 – 32 channels × 4 depths, distinct
+content per channel) map the multichannel layout.
+
+| direction | before this round | now |
+| --- | --- | --- |
+| vendor-encoded → this decoder, bit-exact against the source PCM (and the vendor's own decode) | 819 of 1110 | **1090 of 1110** |
+| this encoder → vendor verify (`mac -v`: file digest + every frame CRC) | 835 of 835 written (290 shapes refused) | **1095 of 1095 written** (30 shapes refused) |
+| this encoder → vendor decode (`mac -d`), byte-identical WAV | 835 of 835 | **1095 of 1095** |
+| this encoder → `ffmpeg` decode, bit-exact | 825 of 825 it accepts | **825 of 825 it accepts** |
+| layout corpus (1 – 32 channels × 4 depths), vendor → this decoder | — | **122 of 124** |
+
+Reading the table:
+
+- The vendor tool wrote 1110 of the 1125 cases; it refuses 0-sample
+  input and 33 channels.
+- The 20 vendor files this crate does not decode are the 7-channel
+  16-bit and 24-bit streams with content, and **the vendor tool cannot
+  decode them either** (`mac -d` fails on its own output; `mac -v`
+  passes). This crate refuses to *write* that shape (25 cases) and 33
+  channels (5 cases), and decodes a 7-channel 16 / 24-bit frame only
+  when its stored CRC agrees with the unpaired reading (digital silence
+  does). Seven channels at 8 and 32 bits are fine in both tools. The two
+  layout-corpus misses are the same shape.
+- `ffmpeg` decodes mono and stereo at 8 / 16 / 24 bits; it does not
+  open the other 270 cases from either encoder, so they are not counted
+  for it.
+- "Before this round" failed on shape, not on arithmetic: more than two
+  channels, 32-bit samples, and the 1179648-block frames the vendor
+  tool writes at level 5000.
+
+Seeking through the registry demuxer is checked in `tests/demux_seek.rs`
+for 16 / 24 / 32-bit, stereo and 6-channel streams: every frame edge,
+its neighbours and a pseudo-random spread of blocks, compared against
+the whole-file decode from the target block to the end.
+
+What is **not** covered by any measurement: files written by tools older
+than 3.99 (the vendor tool writes 3.99 only, and no older file is
+available to this crate's tests), and tag blocks (see below).
+
+Tool-free pins of all this live in `tests/interop_shapes.rs`: 16 small
+vendor streams checked against the digest of their source PCM, and the
+digests of 16 files this encoder writes — the exact files the vendor
+tool verified and decoded.
+
+## Not supported
+
+- **Files older than 3.99 are unverified, and below 3.93 undecoded.**
+  The header of every version parses. For 3.93 – 3.98 the decoder
+  implements the staged description of the older entropy path, filter
+  adaptation rule and predictor form, but those have only ever been
+  exercised against streams this crate synthesised itself; the staged
+  conformance record reports that a genuine 3.94 stream fails its frame
+  CRC here. Below 3.93 nothing is decoded (`Error::NotImplemented`; the
+  demuxer refuses the file).
+- **Seven channels at 16 or 24 bits** — no reference exists (above).
+- **Tags.** Bytes before the `'MAC '` magic (an ID3v2 block) and after
+  the audio data (APEv2 / ID3v1) are skipped; nothing is read from
+  them, and the demuxer reports no metadata. The encoder can append a
+  caller-supplied tag blob verbatim. The tag layouts are not in the
+  staged material.
+- **The encoder writes 3.99 only**, with one WAV-style header blob; it
+  always uses 73728 blocks per frame unless told otherwise (the vendor
+  tool uses larger frames at levels 4000 and 5000 — both read both).
+- Float PCM, and WAV input that is not integer PCM.
+
+## Hostile input
+
+Parsing and decoding untrusted bytes returns an error or audio, never a
+panic, and identically in debug and release builds:
+
+- `FileInfo::parse` validates every header-declared quantity (lengths
+  and offsets with checked arithmetic, sample rate, channel count, bit
+  depth, frame geometry, a strictly increasing seek table anchored at
+  the frame data) and every accessor on the result is total.
+- A frame is refused before anything is sized by it when its block
+  count is more than the bytes present could code.
+- A frame flagged silent carries no payload, so a few bytes legitimately
+  stand for megabytes of audio. `ApeDecoder` therefore holds the PCM one
+  call may produce to an **output limit**, by default 64 MiB plus 4096
+  bytes per input byte — far above what real audio reaches. A file that
+  really is long stretches of digital silence can exceed it:
+  `with_output_limit(u64::MAX)` lifts it for trusted input. The registry
+  decoder honours `DecoderLimits::max_alloc_bytes_per_frame`.
+- `fuzz/` holds four cargo-fuzz targets (header parse, arbitrary bytes
+  through every decode entry point, a valid stream with mutated frames,
+  encode → decode round trip), built with overflow checks and debug
+  assertions; a workflow runs them daily. The whole test suite also
+  passes in release with overflow checks on.
+
+## Through the `oxideav-core` registry
+
+With the default `registry` feature the crate registers codec id `ape`
+(decoder + encoder, `'MAC '` payload magic) and container `ape`
+(demuxer, muxer, probe, `.ape` extension).
+
+- **Demuxer**: one packet per APE frame, read from the file by
+  seek-table position without loading it whole. `pts` is the frame's
+  first block in a `1 / sample_rate` time base; every packet is a key
+  frame (frames are independent). `seek_to` lands on the frame holding
+  the requested block and returns that frame's first block — drop
+  `target - returned` decoded blocks to be sample-exact.
+- **Decoder**: fed by that demuxer it decodes one frame per packet; fed
+  the bytes of a whole `.ape` file in one or more packets (the
+  payload-magic route) it parses the file itself. Output is interleaved
+  little-endian `U8` / `S16` / `S24` / `S32`, each frame checked against
+  its stored CRC. It reports `output_params`.
+- **Encoder**: interleaved PCM frames in, one packet holding the
+  finished file out after `flush` (the header stores the frame count,
+  seek table and digest). Options: `compression_level` (`fast` …
+  `insane` or `1000` … `5000`) and `blocks_per_frame`, bare or under
+  `ape.`; keys under another container's namespace are ignored.
+- **Muxer**: writes that packet.
+
+## Performance
+
+`cargo bench --bench throughput` — 10 s of a synthetic music-like
+44.1 kHz stereo signal, best of three, single thread, Apple M-series,
+in multiples of real time (before → after this round's work):
+
+| level | 16-bit encode | 16-bit decode | 24-bit encode | 24-bit decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 1000 | 327 → **514** | 275 → **479** | 261 → **429** | 239 → **433** |
+| 2000 | 222 → **361** | 198 → **351** | 189 → **317** | 181 → **333** |
+| 3000 | 172 → **341** | 164 → **348** | 150 → **303** | 146 → **322** |
+| 4000 | 111 → **233** | 113 → **239** | 102 → **214** | 108 → **230** |
+| 5000 | 60 → **106** | 63 → **108** | 57 → **102** | 61 → **106** |
+
+Encoding and decoding are serial; a file's frames are independent, so a
+caller that wants threads can decode frames (or demuxed packets) in
+parallel.
+
+## Building blocks
+
+The sections below document the internal layers, most of which are
+`#[doc(hidden)]` public modules kept for testing and experimentation.
 
 **Phase 1** lands the 8-byte file-header prefix the staged docs at
 `docs/audio/ape/wiki/Monkeys_Audio.wiki` pin:
@@ -478,20 +618,18 @@ whole-file synthetic streams in `tests/synthetic_roundtrip.rs`.
 
 ## Encoder (PCM → `.ape`)
 
-The `encoder` + `writer` + `md5` modules close the loop: a real
-Monkey's Audio encoder producing complete 3990-era files. Every stage
-is the exact inverse of a decode step the staged format reference
-pins — the byte-exact decoder is the oracle — run in reverse order:
-§4.2 frame flags (per-channel silence, pseudo-stereo), §6.9
-decorrelation (`Y = s1 - s0`, `X = s0 + Y/2`, truncating), the §6
-predictor chain mirrors with the §6.1 cross terms, the §2.6 residual
-entropy encoder over the §4.4 per-sample stereo interleave (per-frame
-`k = 10, KSum = 16384`), the §4.2/§4.3 prologue + structural pad, the
-§4.1 LE-word audio-region layout, and the §1 container (descriptor,
-header, seek table, WAV-header/terminating blob pass-through, and the
-§1.8 `cFileMD5` from a self-contained RFC 1321 module). All five
-compression levels; 8/16/24-bit; mono and stereo; streaming input in
-any chunking (chunking-invariant output).
+The `encoder` + `writer` + `md5` modules produce complete 3.99 files.
+Every stage is the inverse of a decode step — the decoder is the
+oracle — run in reverse order: §4.2 frame flags (per-channel silence,
+pseudo-stereo; mono and stereo only), §6.9 decorrelation (`Y = s1 - s0`,
+`X = s0 + Y/2`, truncating), the §6 predictor chain mirrors with the
+§6.1 cross terms, the §2.6 residual entropy encoder over the §4.4
+per-block interleave (per-frame `k = 10, KSum = 16384`), the §4.2/§4.3
+prologue + structural pad, the §4.1 LE-word audio-region layout, and the
+§1 container (descriptor, header, seek table, WAV-header / terminating
+blob pass-through, and the §1.8 `cFileMD5` from a self-contained RFC
+1321 module). Input may arrive in any chunking; the output does not
+depend on it.
 
 ```rust
 use oxideav_ape::{encode_pcm, ApeDecoder, CompressionLevel, EncoderConfig};
@@ -506,48 +644,36 @@ assert_eq!(dec.decode_all_bytes().unwrap().len(), 10);
 
 `ApeEncoder` is the streaming form (`push_samples` /
 `push_interleaved_bytes` → `finish`); `encode_wav` splits a RIFF/WAVE
-file and stores its header and trailing bytes verbatim (the §1.1
-blob pass-through); a trailing APEv2/ID3v1 tag can be appended
-verbatim via `EncoderConfig::trailing_tag` (pass-through only — the
-crate neither parses nor synthesises tags). `writer::FileLayout`
-reproduces every vendor fixture byte-for-byte from parsed fields,
-`cFileMD5` included.
+file and stores its header and trailing bytes verbatim (the §1.1 blob
+pass-through); a trailing tag blob can be appended verbatim via
+`EncoderConfig::trailing_tag`. `writer::FileLayout` reproduces the
+r210 vendor fixtures byte-for-byte from parsed fields, `cFileMD5`
+included.
 
-**Black-box validation** (reference console binary v13.22, invoked
-opaquely; 280/280 checks): at every level × depth × channel shape,
-our files decode byte-exactly through the vendor decoder **and pass
-its whole-file verify** (which checks `cFileMD5` and every frame
-CRC), and vendor-encoded files decode byte-exactly through us —
-including levels 3000/4000/5000, which no corpus fixture covers. Our
-compressed sizes equal the vendor's to within the final coder-flush
-bytes per frame (single-frame files typically differ by 0–4 bytes
-total; ratios match to 0.01 %). A vendor file with a non-empty
-terminating blob settled the staged §1.8 GAP black-box: the blob
-folds into `cFileMD5` immediately after the frame data — exactly the
-write-order inference this crate implements.
+Compressed size tracks the vendor tool's: on the same input at the same
+level and frame size the two differ by the coder's final flush bytes
+per frame.
 
-Measured ratios (our output = vendor output size to within flush
-bytes, all levels): ±3000 uniform noise 81.6 → 80.7 %, rail-to-rail
-square 45.6 → 38.9 %, swept sine 18.7 → 17.4 %, DC 11.3 → 11.1 %,
-digital silence 0.06 %, full-range noise ~102–103 % (incompressible;
-matches the vendor byte-for-byte-sized).
+### Layouts outside the staged reference
 
-## Framework registration
+Two stream shapes are implemented from the vendor tool's observable
+behaviour alone — each rule was fitted until every frame's stored CRC
+and the source PCM agreed across the matrix above, and is documented at
+its use site:
 
-With the `registry` feature (default on) the crate declares itself to
-`oxideav-core`: codec id **`ape`**, decoder + encoder factories
-(`make_decoder` / `make_encoder`, also exposed directly per the
-dual-API convention), a schema-validated encoder options struct
-(`ApeEncoderOptions`: `compression_level` as label or raw
-`1000..5000` code, `blocks_per_frame`), and the `'MAC '`
-payload-magic claim. `FrameworkDecoder` is the packet-facing
-adapter — Monkey's Audio is a self-contained file format, so the
-whole file's bytes stream in via one or more packets and one
-CRC-verified interleaved `AudioFrame` per APE frame streams out, with
-block-accurate `pts`. `FrameworkEncoder` mirrors the contract:
-interleaved-PCM `AudioFrame`s in any chunking, `flush`, then one
-packet holding the complete `.ape` file (the container finalises its
-frame count, seek table, and MD5 at close).
+- **Three or more channels** (`pcm::multichannel_pairs`): one coded
+  array per channel, interleaved per block, each through its own
+  mono-form predictor chain with no cross term. At 16 and 24 bits some
+  pairs carry the §6.9 average / difference transform — channels (0,1)
+  and (2,3) of four, (0,1) and (4,5) of six, (0,1), (4,5) and (6,7) of
+  eight to thirty-two; three and five channels pair nothing. At 8 and
+  32 bits nothing is paired. No multichannel frame in the measured set
+  carries a flags word, so a flagged one is refused.
+- **32-bit samples**: the folded entropy value is 64 bits wide against a
+  32-bit wrapping `KSum`; the predictor runs on 64-bit values, with
+  16-bit saturated filter history, 32-bit filter weights, a 64-bit dot
+  product and running average, and sign extractions that read bit 31 of
+  the value; the stereo transform wraps in 32 bits.
 
 ## Scalar constants + pinned closed forms
 
@@ -597,65 +723,39 @@ own closed form is wired.
 
 | Feature    | Default | Effect                                                                 |
 |------------|:-------:|------------------------------------------------------------------------|
-| `registry` | yes     | Pulls in `oxideav-core` and declares the codec to the framework registry (decoder + encoder factories, payload magic). |
+| `registry` | yes     | Pulls in `oxideav-core` and registers the codec (decoder + encoder, payload magic) and the container (demuxer, muxer, probe). |
 
-`default-features = false` gives a standalone build that exposes
-only the file-header parser API surface and the crate-local
-`Error` enum, with no framework dependency tree.
-
-## Out of scope (per the staged GAP list)
-
-- **Files below version 3.93** (§6.2): the staged-era decoder rejects
-  them outright and the legacy classes are absent from the extraction
-  source; `decode_frame` returns the entropy layer's residual arrays
-  for such files instead of guessing.
-- **Pre-3990 conformance against real archives**: the `< 3990`
-  entropy path, the era-B `delta[]` rule, and the 3930-era predictor
-  are staged source-extracted fact and regression-locked by synthetic
-  round-trips, but the vendor encoder emits 3990 streams only, so no
-  genuine archived pre-3990 stream has confirmed them black-box
-  (staged GAP — needs an archive staged as a file).
-- **≥ 3-channel** sample reassembly (staged GAP; the snapshot's
-  multichannel wrapper is dead code describing no shipping stream).
-- **Old-file seek-bit-table semantics** (`<= 3800`, staged GAP).
-- **Pre-3990 / multichannel encoding**: the encoder writes the
-  3990-era format only (1–2 channels, 8/16/24-bit) — the same
-  envelope the current vendor encoder emits.
-
-(The terminating-blob position inside `cFileMD5`, previously a staged
-GAP, is settled black-box: the blob folds in immediately after the
-frame data — confirmed against a vendor-encoded file carrying one,
-and the vendor verifier accepts this crate's digests.)
+`default-features = false` gives a standalone build — the whole decoder
+and encoder (`ApeDecoder`, `ApeEncoder`, `FileInfo`, …) with no
+framework dependency; only the registry adapters and the container
+module are left out.
 
 ## Clean-room wall
 
-Three clean-room sources were consulted: the staged format reference
-at `docs/audio/ape/format-reference.md` (range coder + header/tail +
-the §6 predictor/`delta[]`/entropy-state chapters, with provenance
-under `docs/audio/ape/provenance/`), the workspace-local mirror at
-`docs/audio/ape/wiki/Monkeys_Audio.wiki`
-(a verbatim CC-BY-SA multimedia.cx behavioural snapshot fetched
-2026-05-06), and the extractor's functional-data tables under
+Sources consulted: the staged format reference at
+`docs/audio/ape/format-reference.md` (range coder, header / tail, and
+the §6 predictor / `delta[]` / entropy-state chapters, with provenance
+under `docs/audio/ape/provenance/`), the fixture notes under
+`docs/audio/ape/fixtures/`, the workspace-local mirror at
+`docs/audio/ape/wiki/Monkeys_Audio.wiki` (a verbatim CC-BY-SA
+multimedia.cx behavioural snapshot fetched 2026-05-06), and the
+extractor's functional-data tables under
 `docs/audio/ape-cleanroom/tables/` (`counts_le3980`, `counts_ge3990`,
 `freqs_le3980`, `freqs_ge3990`, `powers_of_two_minus_one`,
 `filter_config`, and `scalars`). The CSV tables this crate ships under
 `src/tables/` are byte-for-byte copies of those extractor files (plus
-`ksum_min_boundary.csv`, transcribed from the staged format
-reference); the §6 constants (range-coder registers, predictor weight
-seeds, delta magnitudes, shifts) are transcribed from the format
-reference with section citations at every use site. The crate
-deliberately does **not** consult, quote,
-paraphrase, or cross-check against any external implementation source,
-any reverse-engineering writeup beyond the cited sources, or any other
-online resource.
+`ksum_min_boundary.csv`, transcribed from the staged format reference);
+the §6 constants are transcribed from the format reference with section
+citations at every use site. No implementation source of any kind was
+consulted, quoted, paraphrased or used as a cross-check.
 
-Black-box validation against the reference **binary** (console
-encoder v13.18, invoked as an opaque tool over engineered PCM inputs)
-established the frame-layout facts the staged reference marks as GAPs
-and produced the committed `tests/fixtures/*.ape`; the encoder was
-additionally validated both directions against the console binary
-v13.22 (opaque invocations of its compress / decompress / verify
-modes only). The binary's source was never consulted. The MD5 module
+Black-box tools: the vendor console binary (v13.18 for the first
+fixtures, v13.22 since) through its compress / decompress / verify
+modes, and `ffmpeg` as a second decoder — both invoked as opaque
+programs over engineered PCM. Everything the staged reference does not
+describe (the frame layout facts it marks as measured, and the
+multichannel and 32-bit layouts above) was established that way, with
+the streams' own stored CRCs as the fitness test. The MD5 module
 implements the public RFC 1321 algorithm from its specification.
 
 ## License
