@@ -205,23 +205,20 @@ pub fn symbol_interval(counts: &[u32; MODEL_ELEMENTS + 1], symbol: usize) -> Opt
 /// `cum_freq >= RANGE_TOTAL_WIDTH` (out of the table's total range)
 /// clamps to the last symbol `MODEL_ELEMENTS - 1`.
 ///
-/// The table is monotonic, so this is a binary search; for the 64-entry
-/// model the difference against a linear scan is immaterial, but the
-/// search keeps the lookup branch-predictable and total-range-correct.
+/// The lookup is the upward linear scan the staged reference describes
+/// (§2.5: step the symbol up while the value reaches the next
+/// cumulative entry). The model is steeply front-loaded — the first
+/// symbols hold most of the 65536 total — so the scan usually ends
+/// within a step or two, on a branch the processor predicts well; a
+/// bisection of the same table spends six hard-to-predict branches on
+/// every value.
 #[inline]
 pub fn symbol_for_cum_freq(counts: &[u32; MODEL_ELEMENTS + 1], cum_freq: u32) -> usize {
-    // Largest `s` such that counts[s] <= cum_freq, clamped to the model.
-    let mut lo = 0usize;
-    let mut hi = MODEL_ELEMENTS; // exclusive upper symbol bound
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2;
-        if counts[mid] <= cum_freq {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+    let mut symbol = 0usize;
+    while symbol < MODEL_ELEMENTS - 1 && cum_freq >= counts[symbol + 1] {
+        symbol += 1;
     }
-    lo
+    symbol
 }
 
 #[cfg(test)]
@@ -399,7 +396,7 @@ mod tests {
     #[test]
     fn exhaustive_cum_freq_inverse_over_the_full_range() {
         // Every cumulative-frequency value in [0, 65536) must decode —
-        // via the binary search — to the unique symbol whose half-open
+        // via the lookup — to the unique symbol whose half-open
         // interval contains it. Walk the table linearly alongside so
         // the check is independent of the search implementation.
         for counts in [&COUNTS_LE3980, &COUNTS_GE3990] {

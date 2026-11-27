@@ -203,39 +203,59 @@ impl NnFilter {
     }
 
     /// §6.5 step 1: the 32-bit wrapping dot product over the last
-    /// `order` history elements.
+    /// `order` history elements. Wrapping addition is associative, so
+    /// the sum may be formed in any grouping: the taps are walked
+    /// sixteen at a time (§6.4 — every order is a multiple of 16) into
+    /// sixteen independent partial sums, which the compiler keeps in
+    /// vector registers.
+    #[inline]
     fn dot(&self) -> i32 {
         let base = self.cursor - self.order;
-        let mut acc = 0i32;
-        for j in 0..self.order {
-            acc = acc
-                .wrapping_add(i32::from(self.input[base + j]).wrapping_mul(i32::from(self.m[j])));
+        let input = self.input[base..base + self.order].as_chunks::<16>().0;
+        let weights = self.m.as_chunks::<16>().0;
+        let mut acc = [0i32; 16];
+        for (x, w) in input.iter().zip(weights) {
+            for k in 0..16 {
+                acc[k] = acc[k].wrapping_add(i32::from(x[k]) * i32::from(w[k]));
+            }
         }
-        acc
+        acc.iter().fold(0i32, |a, &b| a.wrapping_add(b))
     }
 
     /// §6.5 step 2: sign-sign weight update from the incoming value.
+    #[inline]
     fn adapt_weights(&mut self, incoming: i32) {
         let base = self.cursor - self.order;
+        let delta = &self.delta[base..base + self.order];
         match incoming.cmp(&0) {
             core::cmp::Ordering::Less => {
-                for j in 0..self.order {
-                    self.m[j] = self.m[j].wrapping_add(self.delta[base + j]);
+                for (w, &d) in self.m.iter_mut().zip(delta) {
+                    *w = w.wrapping_add(d);
                 }
             }
             core::cmp::Ordering::Greater => {
-                for j in 0..self.order {
-                    self.m[j] = self.m[j].wrapping_sub(self.delta[base + j]);
+                for (w, &d) in self.m.iter_mut().zip(delta) {
+                    *w = w.wrapping_sub(d);
                 }
             }
             core::cmp::Ordering::Equal => {}
         }
     }
 
+    /// Steps 1 and 2 for the decode direction (the incoming value is
+    /// known before the dot product).
+    #[inline]
+    fn dot_and_adapt(&mut self, incoming: i32) -> i32 {
+        let dot = self.dot();
+        self.adapt_weights(incoming);
+        dot
+    }
+
     /// §6.5 steps 4-6 shared by both directions: store the history
     /// element, run the §6.6 `delta[]` rule from `signal` (the decode
     /// direction's output / the encode direction's input — the same
     /// reconstructed signal), and advance the rolling buffers.
+    #[inline]
     fn push_and_advance(&mut self, signal: i32) {
         let c = self.cursor;
         self.input[c] = saturate_i16(signal);
@@ -371,9 +391,9 @@ impl NnFilter {
     }
 
     /// Decode-direction step (§6.5): residual in, signal out.
+    #[inline]
     pub fn decode(&mut self, residual: i32) -> i32 {
-        let dot = self.dot();
-        self.adapt_weights(residual);
+        let dot = self.dot_and_adapt(residual);
         let rounding = 1i32 << (self.shift - 1);
         let out = residual.wrapping_add(dot.wrapping_add(rounding) >> self.shift);
         self.push_and_advance(out);
@@ -389,6 +409,7 @@ impl NnFilter {
     /// §6.6 notes the vendor encode side always pairs with era A; this
     /// mirror follows the instance's own era so either decode branch
     /// can be exercised round-trip.
+    #[inline]
     pub fn encode(&mut self, signal: i32) -> i32 {
         let dot = self.dot();
         let rounding = 1i32 << (self.shift - 1);

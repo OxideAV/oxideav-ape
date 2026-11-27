@@ -22,3 +22,7 @@ registry = ["dep:oxideav-core"]
 
 [dependencies]
 oxideav-core = { version = "0.1", optional = true }
+
+[[bench]]
+name = "throughput"
+harness = false

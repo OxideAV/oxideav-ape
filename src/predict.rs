@@ -136,12 +136,21 @@ impl<const N: usize> OffsetBuffers<N> {
 /// arm over the signal's own history and a 5-tap arm over the
 /// cross-channel term, combined at `v + ((A + (B >> 1)) >> 10)`, with
 /// unit-step sign-sign weight adaptation.
+///
+/// The staged description keeps both histories in 512-element rolling
+/// buffers; only the newest four (five) slots are ever read, so this
+/// holds exactly those, newest first. The adaptation sign of a slot is
+/// derived from the slot's value when it is used: §6.7.1 notes a slot
+/// is frozen after its second write, so the stored sign and the
+/// recomputed one are the same number.
 #[derive(Debug, Clone)]
 pub struct OffsetPredictor3950 {
-    /// `[pred_a, pred_b, adapt_a, adapt_b]` rolling buffers.
-    bufs: OffsetBuffers<4>,
-    m_a: [i32; OFFSET_HISTORY],
-    m_b: [i32; OFFSET_HISTORY],
+    /// Arm A history, lag 0 first.
+    pred_a: [i32; 4],
+    /// Arm B history, lag 0 first.
+    pred_b: [i32; 5],
+    m_a: [i32; 4],
+    m_b: [i32; 5],
     last_a: i32,
     /// The compress-direction first-order filter on the incoming cross
     /// term (§6.7.1 step 1 / §6.8).
@@ -155,17 +164,57 @@ impl Default for OffsetPredictor3950 {
 }
 
 impl OffsetPredictor3950 {
-    /// Fresh per-frame state: zero buffers, the §6.7 A-arm weight
+    /// Fresh per-frame state: zero history, the §6.7 A-arm weight
     /// seeds, an all-zero B arm.
     pub fn new() -> Self {
-        let mut m_a = [0i32; OFFSET_HISTORY];
-        m_a[..OFFSET_WEIGHT_SEEDS.len()].copy_from_slice(&OFFSET_WEIGHT_SEEDS);
         OffsetPredictor3950 {
-            bufs: OffsetBuffers::new(),
-            m_a,
-            m_b: [0; OFFSET_HISTORY],
+            pred_a: [0; 4],
+            pred_b: [0; 5],
+            m_a: OFFSET_WEIGHT_SEEDS,
+            m_b: [0; 5],
             last_a: 0,
             cross_filter: FirstOrderFilter::new(),
+        }
+    }
+
+    /// §6.7.1 steps 1-3 up to the combined prediction term: push the
+    /// block's history (each arm's lag-1 slot becomes a first
+    /// difference; the B arm's lag-0 slot is the compress-form
+    /// first-order filter of the cross term), form the two dot
+    /// products, and return `(A + (B >> 1)) >> 10`.
+    #[inline]
+    fn push_and_predict(&mut self, cross: i32) -> i32 {
+        self.pred_a.copy_within(0..3, 1);
+        self.pred_a[0] = self.last_a;
+        self.pred_a[1] = self.pred_a[0].wrapping_sub(self.pred_a[1]);
+        self.pred_b.copy_within(0..4, 1);
+        self.pred_b[0] = self.cross_filter.compress(cross);
+        self.pred_b[1] = self.pred_b[0].wrapping_sub(self.pred_b[1]);
+
+        let mut prediction_a = 0i32;
+        for (p, w) in self.pred_a.iter().zip(&self.m_a) {
+            prediction_a = prediction_a.wrapping_add(p.wrapping_mul(*w));
+        }
+        let mut prediction_b = 0i32;
+        for (p, w) in self.pred_b.iter().zip(&self.m_b) {
+            prediction_b = prediction_b.wrapping_add(p.wrapping_mul(*w));
+        }
+        prediction_a.wrapping_add(prediction_b >> 1) >> COMBINE_SHIFT_3950
+    }
+
+    /// Unit-step sign-sign weight update, keyed on the sign of the
+    /// *input* `v` (±1 per tap per block).
+    #[inline]
+    fn adapt(&mut self, v: i32) {
+        let dir = v.signum();
+        if dir == 0 {
+            return;
+        }
+        for (w, p) in self.m_a.iter_mut().zip(&self.pred_a) {
+            *w = w.wrapping_sub(dir * sign_flag(*p));
+        }
+        for (w, p) in self.m_b.iter_mut().zip(&self.pred_b) {
+            *w = w.wrapping_sub(dir * sign_flag(*p));
         }
     }
 
@@ -174,66 +223,13 @@ impl OffsetPredictor3950 {
     /// Y instance, this block's Y for the X instance, `0` for mono /
     /// pseudo-stereo). Returns the **pre-stage-1** value (`current`);
     /// the caller feeds it through the outer [`FirstOrderFilter`].
+    #[inline]
     pub fn step(&mut self, v: i32, cross: i32) -> i32 {
-        let c = self.bufs.cursor;
-        let [pred_a, pred_b, adapt_a, adapt_b] = &mut self.bufs.bufs;
-
-        // 1. Push history; each arm's lag-1 slot becomes a first
-        //    difference; the B arm's lag-0 slot is the compress-form
-        //    first-order filter of the cross term.
-        pred_a[c] = self.last_a;
-        pred_a[c - 1] = pred_a[c].wrapping_sub(pred_a[c - 1]);
-        pred_b[c] = self.cross_filter.compress(cross);
-        pred_b[c - 1] = pred_b[c].wrapping_sub(pred_b[c - 1]);
-
-        // Refresh the adaptation signs for lags 0 and 1 (the deeper
-        // slots are frozen after their second write, so their stored
-        // signs stay correct — §6.7.1).
-        adapt_a[c] = sign_flag(pred_a[c]);
-        adapt_a[c - 1] = sign_flag(pred_a[c - 1]);
-        adapt_b[c] = sign_flag(pred_b[c]);
-        adapt_b[c - 1] = sign_flag(pred_b[c - 1]);
-
-        // 2. Two dot products — 4 taps on A, 5 taps on B.
-        let mut prediction_a = 0i32;
-        for (i, w) in self.m_a.iter().enumerate().take(4) {
-            prediction_a = prediction_a.wrapping_add(pred_a[c - i].wrapping_mul(*w));
-        }
-        let mut prediction_b = 0i32;
-        for (i, w) in self.m_b.iter().enumerate().take(5) {
-            prediction_b = prediction_b.wrapping_add(pred_b[c - i].wrapping_mul(*w));
-        }
-
-        // 3. Combine — B enters at half weight, then the fixed shift.
-        let current =
-            v.wrapping_add(prediction_a.wrapping_add(prediction_b >> 1) >> COMBINE_SHIFT_3950);
-
-        // Unit-step sign-sign weight update, keyed on the sign of the
-        // *input* v (±1 per tap per block).
-        match v.cmp(&0) {
-            core::cmp::Ordering::Greater => {
-                for i in 0..4 {
-                    self.m_a[i] = self.m_a[i].wrapping_sub(adapt_a[c - i]);
-                }
-                for i in 0..5 {
-                    self.m_b[i] = self.m_b[i].wrapping_sub(adapt_b[c - i]);
-                }
-            }
-            core::cmp::Ordering::Less => {
-                for i in 0..4 {
-                    self.m_a[i] = self.m_a[i].wrapping_add(adapt_a[c - i]);
-                }
-                for i in 0..5 {
-                    self.m_b[i] = self.m_b[i].wrapping_add(adapt_b[c - i]);
-                }
-            }
-            core::cmp::Ordering::Equal => {}
-        }
-
+        let current = v.wrapping_add(self.push_and_predict(cross));
+        self.adapt(v);
         // The history stores the value BEFORE the scaled first-order
         // stage (§6.7.1).
         self.last_a = current;
-        self.bufs.advance();
         current
     }
 
@@ -244,54 +240,11 @@ impl OffsetPredictor3950 {
     /// trajectory. Solving `current = v + P` for `v` — every other
     /// quantity in the step is independent of `v` except the weight
     /// update, which keys on the recovered `v`'s sign.
+    #[inline]
     pub fn step_encode(&mut self, current: i32, cross: i32) -> i32 {
-        let c = self.bufs.cursor;
-        let [pred_a, pred_b, adapt_a, adapt_b] = &mut self.bufs.bufs;
-
-        pred_a[c] = self.last_a;
-        pred_a[c - 1] = pred_a[c].wrapping_sub(pred_a[c - 1]);
-        pred_b[c] = self.cross_filter.compress(cross);
-        pred_b[c - 1] = pred_b[c].wrapping_sub(pred_b[c - 1]);
-
-        adapt_a[c] = sign_flag(pred_a[c]);
-        adapt_a[c - 1] = sign_flag(pred_a[c - 1]);
-        adapt_b[c] = sign_flag(pred_b[c]);
-        adapt_b[c - 1] = sign_flag(pred_b[c - 1]);
-
-        let mut prediction_a = 0i32;
-        for (i, w) in self.m_a.iter().enumerate().take(4) {
-            prediction_a = prediction_a.wrapping_add(pred_a[c - i].wrapping_mul(*w));
-        }
-        let mut prediction_b = 0i32;
-        for (i, w) in self.m_b.iter().enumerate().take(5) {
-            prediction_b = prediction_b.wrapping_add(pred_b[c - i].wrapping_mul(*w));
-        }
-
-        let v = current
-            .wrapping_sub(prediction_a.wrapping_add(prediction_b >> 1) >> COMBINE_SHIFT_3950);
-
-        match v.cmp(&0) {
-            core::cmp::Ordering::Greater => {
-                for i in 0..4 {
-                    self.m_a[i] = self.m_a[i].wrapping_sub(adapt_a[c - i]);
-                }
-                for i in 0..5 {
-                    self.m_b[i] = self.m_b[i].wrapping_sub(adapt_b[c - i]);
-                }
-            }
-            core::cmp::Ordering::Less => {
-                for i in 0..4 {
-                    self.m_a[i] = self.m_a[i].wrapping_add(adapt_a[c - i]);
-                }
-                for i in 0..5 {
-                    self.m_b[i] = self.m_b[i].wrapping_add(adapt_b[c - i]);
-                }
-            }
-            core::cmp::Ordering::Equal => {}
-        }
-
+        let v = current.wrapping_sub(self.push_and_predict(cross));
+        self.adapt(v);
         self.last_a = current;
-        self.bufs.advance();
         v
     }
 }
@@ -482,6 +435,7 @@ impl ArrayPredictor {
     /// Decode one value: entropy residual in, channel signal out.
     /// `cross` is the §6.1 cross-channel term; the 3930-era form
     /// ignores it (that era has none).
+    #[inline]
     pub fn decode(&mut self, residual: i32, cross: i32) -> i32 {
         let mut v = residual;
         for f in &mut self.nn {
@@ -502,6 +456,7 @@ impl ArrayPredictor {
     /// every step for any signal. The staged reference pins only the
     /// decode direction; this inverse exists for round-trip validation
     /// of the branches no vendor fixture can reach (§6.13).
+    #[inline]
     pub fn encode(&mut self, signal: i32, cross: i32) -> i32 {
         let mut v = match &mut self.form {
             PredictorForm::V3950 { offset, output } => {
@@ -743,16 +698,13 @@ mod tests {
         // filter of the cross term: c - ((prev*31)>>5).
         let mut p = OffsetPredictor3950::new();
         p.step(0, 64);
-        let c = p.bufs.cursor;
-        let pred_b = &p.bufs.bufs[1];
-        assert_eq!(pred_b[c - 1], 64, "first block: 64 - 0");
+        assert_eq!(p.pred_b[0], 64, "first block: 64 - 0");
         p.step(0, 64);
-        // Second block wrote 64 - (64*31>>5) = 64 - 62 = 2 at lag 0,
-        // then the lag-1 slot became 2 - 64 = -62 on... not yet — the
-        // difference rewrite happens on the NEXT push. Lag 1 (the slot
-        // just written) still holds 2.
-        let c = p.bufs.cursor;
-        assert_eq!(p.bufs.bufs[1][c - 1], 2);
+        // Second block: 64 - (64*31>>5) = 64 - 62 = 2 at lag 0, and the
+        // previous slot, now lag 1, rewritten as the first difference
+        // 2 - 64 = -62.
+        assert_eq!(p.pred_b[0], 2);
+        assert_eq!(p.pred_b[1], -62);
     }
 
     #[test]

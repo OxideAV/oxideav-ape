@@ -414,16 +414,23 @@ pub fn interleave_pcm_bytes(channels: &[Vec<i32>], bits_per_sample: u16) -> Resu
             return Err(Error::Malformed("bits per sample outside {8, 16, 24, 32}"));
         }
     };
-    let mut out = Vec::with_capacity(n * channels.len() * bytes_per);
-    for i in 0..n {
-        for ch in channels {
-            let v = ch[i];
-            match bits_per_sample {
-                8 => out.push(v.wrapping_add(128) as u8),
-                16 => out.extend_from_slice(&(v as i16).to_le_bytes()),
-                24 => out.extend_from_slice(&(v as u32).to_le_bytes()[..3]),
-                _ => out.extend_from_slice(&v.to_le_bytes()),
+    let align = channels.len() * bytes_per;
+    let mut out = vec![0u8; n * align];
+    if align == 0 {
+        return Ok(out);
+    }
+    // One pass per channel, writing its bytes at their place in every
+    // sample frame.
+    for (c, ch) in channels.iter().enumerate() {
+        let at = c * bytes_per;
+        let frames = out.chunks_exact_mut(align).zip(ch);
+        match bits_per_sample {
+            8 => frames.for_each(|(f, &v)| f[at] = v.wrapping_add(128) as u8),
+            16 => {
+                frames.for_each(|(f, &v)| f[at..at + 2].copy_from_slice(&(v as i16).to_le_bytes()))
             }
+            24 => frames.for_each(|(f, &v)| f[at..at + 3].copy_from_slice(&v.to_le_bytes()[..3])),
+            _ => frames.for_each(|(f, &v)| f[at..at + 4].copy_from_slice(&v.to_le_bytes())),
         }
     }
     Ok(out)

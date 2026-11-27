@@ -150,15 +150,30 @@ impl<'a> BitInput<'a> {
     /// Read the byte at the current bit index per the §2.2 addressing
     /// (`word[i >> 5] >> (24 - (i & 31))`, generalised across a word
     /// boundary for non-aligned `i`), advancing the index by 8.
+    #[inline]
     pub fn read_byte(&mut self) -> u8 {
         let i = self.bit_pos;
+        self.bit_pos = i.saturating_add(8);
+        if i & 7 == 0 {
+            // Byte-aligned (every vendor-era frame): the addressed
+            // byte is one buffer byte — in order for big-endian words,
+            // mirrored within its 4-byte group for little-endian ones.
+            let p = i >> 3;
+            let index = if self.le_words { p ^ 3 } else { p };
+            let byte = usize::try_from(index)
+                .ok()
+                .and_then(|k| self.data.get(k).copied());
+            if p >= self.data.len() as u64 {
+                self.overrun = self.overrun.saturating_add(1);
+            }
+            return byte.unwrap_or(0);
+        }
         let off = (i & 31) as u32;
         let window = (u64::from(self.word(i >> 5)) << 32) | u64::from(self.word((i >> 5) + 1));
         let byte = ((window >> (56 - off)) & 0xFF) as u8;
         if (i / 8) >= self.data.len() as u64 {
             self.overrun = self.overrun.saturating_add(1);
         }
-        self.bit_pos = i.saturating_add(8);
         byte
     }
 
