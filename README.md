@@ -566,6 +566,7 @@ for i in 0..dec.frame_count() {
     match dec.decode_frame(i).unwrap() {
         FrameDecode::Pcm(channels) => { /* exact PCM, one array per channel */ }
         FrameDecode::Residuals(out) => { /* pre-3930 files only (§6.2 unpinned) */ }
+        _ => continue, // Future frame representations.
     }
 }
 // Or per frame with CRC verification / whole-file:
